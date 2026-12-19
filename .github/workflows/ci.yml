@@ -20,6 +20,7 @@ jobs:
           persist-credentials: false
       - run: |
           python3 -m compileall -q backend tests
+          python3 -S -m unittest tests.test_core
           node --check frontend/app.js
           node --check frontend/admin.js
       - run: |

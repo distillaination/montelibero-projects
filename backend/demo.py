@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import uvicorn
 from litestar.response import Redirect, Response
 
-from . import app
+from . import settings, sqlite_store
 from .server import create_app
 
 
@@ -23,7 +23,7 @@ def preview():
         elif scope['path'].startswith('/gate/'):
             response = Response('В демоверсии используется тестовая учётная запись.', media_type='text/plain')
         else:
-            scope['headers'] = headers + [(b'x-auth-account', app.ADMIN.encode())]
+            scope['headers'] = headers + [(b'x-auth-account', settings.ADMIN.encode())]
             return await site(scope, receive, send)
         await response.to_asgi_response(app=site, request=None)(scope, receive, send)
     return serve
@@ -31,10 +31,10 @@ def preview():
 
 if __name__ == '__main__':
     with TemporaryDirectory() as folder:
-        app.ADMIN = 'G' + 'C' * 55
-        app.ORIGIN = 'http://127.0.0.1:18763'
-        app.DB = str(Path(folder) / 'demo.db')
-        app.CONTACT_DIR = Path(folder)
-        app.GRAPH = Path(folder) / 'graph.json'
-        app.init()
+        settings.ADMIN = 'G' + 'C' * 55
+        settings.ORIGIN = 'http://127.0.0.1:18763'
+        settings.DB = str(Path(folder) / 'demo.db')
+        settings.CONTACT_DIR = Path(folder)
+        settings.GRAPH = Path(folder) / 'graph.json'
+        sqlite_store.init()
         uvicorn.run(preview(), host='127.0.0.1', port=18763, proxy_headers=False)
