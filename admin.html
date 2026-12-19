@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Панель администратора · Общие дела</title>
+<link rel="stylesheet" href="/projects/style.css"><link rel="stylesheet" href="/projects/admin/ui.css">
+<script defer src="/projects/admin/ui.js"></script></head>
+<body><header><a class="brand" href="/projects/">← Общие дела</a><a href="/gate/logout">Выйти</a></header>
+<main><h1>Панель администратора</h1>
+<nav aria-label="Разделы панели"><button id="cardsTab" aria-pressed="true">Карточки</button>
+<button id="usersTab" aria-pressed="false">Пользователи</button></nav>
+<p id="error" role="alert" hidden></p>
+<section id="cardsView">
+<p class="hint">Отметки видны только вам. После обновления карточка снова попадёт в список «К проверке».</p>
+<div class="tools">
+<label>Поиск<input type="search" id="query" placeholder="Дело, имя или уточнение"></label>
+<label>Карточки<select id="filter"><option value="all">Все</option><option value="new">К проверке</option><option value="seen">Проверенные</option><option value="empty">Без участников</option><option value="notes">С уточнениями</option></select></label>
+<button id="reload" class="light">Обновить</button></div>
+<p id="count" aria-live="polite"></p><section id="items">Загрузка…</section>
+</section>
+<section id="usersView" hidden>
+<p class="hint">Дни с последнего визита считаются по вашему местному времени. 0 — сегодня, прочерк — визит с авторизацией ещё не зафиксирован. В столбцах показаны действующие карточки, уточнения и участия.</p>
+<p class="hint">✓ означает обращение к боту.</p>
+<div class="search"><label>Поиск пользователя<input id="person" type="search" placeholder="Имя, ник или адрес"></label>
+<button id="refreshUsers" class="light">Обновить</button></div>
+<div class="scroll"><table><thead><tr><th>Пользователь</th><th>Telegram</th><th>MonteNetBot</th><th>Дней с визита</th><th>Дела</th><th>Уточнения</th><th>Участия</th><th>Действия</th></tr></thead><tbody id="users"></tbody></table></div>
+<p id="noUsers" hidden>Пользователей не найдено.</p>
+</section>
+</main></body></html>

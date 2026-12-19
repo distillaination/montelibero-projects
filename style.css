@@ -1,0 +1,39 @@
+*{box-sizing:border-box}
+:root{--ink:#163935;--green:#006552;--line:#cddbd4;--grey:#526964}
+body{margin:0;background:#f6f7f1;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+header,main{width:min(92%,810px);margin:auto}
+header,.bar,.brand,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{padding:21px 0;border-bottom:1px solid var(--line);font-size:14px}
+a{color:var(--green);text-underline-offset:4px;overflow-wrap:anywhere}
+.brand{text-decoration:none;font-size:17px;font-weight:750;gap:7px}
+#login{text-align:right}
+main{padding-bottom:80px}
+h1{font:normal clamp(40px,7vw,72px)/1 Georgia,serif;letter-spacing:-.04em;margin:54px 0 18px}
+.intro{max-width:530px;font-size:18px;margin:0 0 45px}
+h2{font-size:20px;margin:0}
+#count{font-size:15px;color:var(--grey);margin-left:5px}
+.bar,footer{flex-wrap:wrap}
+button{cursor:pointer;border:none;border-radius:10px;font:600 15px/1.4 system-ui;padding:13px 18px;color:white;background:var(--green)}
+button:hover{background:#00493b}
+button:disabled{opacity:.55;cursor:wait}
+.light{background:#e5f1eb;color:var(--green)}
+.light:hover{background:#d0e7dc}
+article,form,.empty{background:white;border:1px solid var(--line);border-radius:18px;padding:clamp(18px,4vw,30px);margin-top:16px;overflow-wrap:anywhere}
+.empty{text-align:center;background:transparent;border-style:dashed;padding:54px 16px}
+.empty strong{font:normal 27px/1.2 Georgia,serif}
+p{margin:8px 0 0}
+.empty p,small,form p,footer,.meta{color:var(--grey);font-size:14px;font-weight:400}
+label{display:block;font-weight:600}
+textarea{display:block;resize:vertical;width:100%;margin:8px 0 18px;padding:12px;border:1px solid #96ada4;border-radius:8px;font:400 16px/1.5 system-ui;color:inherit}
+form p{margin-bottom:16px}
+#error{color:#972d19}
+.body,.benefit{white-space:pre-wrap}
+.body{font-size:20px;font-weight:600}
+footer{margin-top:20px;padding-top:16px;border-top:1px solid var(--line)}
+footer span{flex:1 1 220px}
+@media(max-width:500px){.bar button,footer button{width:100%}h1{margin-top:36px}.intro{margin-bottom:30px}.brand{font-size:15px}header{font-size:13px}}
+.note{border:0;border-left:3px solid #99cbbb;border-radius:0;margin:16px 0 0;padding:4px 0 4px 14px}
+.actions{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:12px}
+.link{padding:9px 0;color:var(--green);background:transparent;text-align:left}
+.link:hover{background:transparent;text-decoration:underline}
+.remove{color:#993d30}

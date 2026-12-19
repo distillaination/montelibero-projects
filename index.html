@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Общие дела Монтелиберо</title>
+<link rel="stylesheet" href="style.css"><script defer src="app.js"></script>
+</head><body>
+<header><a href="/" class="brand"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M1 22 10 5l6 11 6-11 9 17-5 5-4-10-6 11-6-11-4 10Z"/></svg>Синаполис</a>
+<a id="login" href="/gate/login?next=%2Fprojects%2F">Войти через Stellar</a></header>
+<main>
+<h1>Общие дела<br>Монтелиберо</h1>
+<p class="intro">Предложите идею для движения или присоединитесь к делу, которое вам интересно.</p>
+<div class="bar"><h2>Предложения <span id="count"></span></h2>
+<button id="new" disabled aria-expanded="false" aria-controls="editor">＋ Предложить дело</button></div>
+<form id="editor" hidden>
+<label>Что предлагаете сделать?
+<textarea id="body" maxlength="2000" rows="4" required></textarea></label>
+<label>Чем полезно для движения или участников движения? <small>Необязательно</small>
+<textarea id="benefit" maxlength="1000" rows="3"></textarea></label>
+<p>Предложение и имя автора будут видны всем. Записаться в участники можно отдельно.</p>
+<button>Опубликовать</button> <button class="light" type="button" id="cancel">Отмена</button>
+</form>
+<p id="error" role="alert" hidden></p>
+<section id="list" aria-live="polite">Загружаем предложения…</section>
+<noscript>Для просмотра предложений включите JavaScript.</noscript>
+</main></body></html>
