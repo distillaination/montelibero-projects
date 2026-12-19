@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from ..domain.entities import Project, Proposal, User
 from ..domain.exceptions import Conflict, Forbidden, Invalid
 from ..domain.value_objects import ProjectDescription, ProjectId, StellarAddress, text
-from .ports import CommandBus, CommandMessage, Reviews, Notifications, Views, UnitOfWork
+from .ports import CommandBus, CommandMessage, Reviews, Notifications, ReadModels, UnitOfWork
 
 
 @dataclass(frozen=True)
@@ -73,6 +73,39 @@ class RevokeNotifications(CommandMessage):
 @dataclass(frozen=True)
 class NotificationStatus:
     """Read-only query."""
+
+
+@dataclass(frozen=True)
+class ListProjects:
+    pass
+
+
+@dataclass(frozen=True)
+class AdminDashboard:
+    pass
+
+
+Query = ListProjects | AdminDashboard | NotificationStatus
+
+
+@dataclass(frozen=True)
+class QueryHandlers:
+    models: ReadModels
+    actor: str
+    admin: str | None
+
+    def execute(self, query: Query) -> dict:
+        if isinstance(query, ListProjects):
+            return self.models.listing(self.actor)
+        if not self.actor:
+            raise Forbidden
+        if isinstance(query, AdminDashboard):
+            if self.actor != self.admin:
+                raise Forbidden
+            return self.models.dashboard()
+        if isinstance(query, NotificationStatus):
+            return self.models.status(self.actor)
+        raise Invalid
 
 
 ProjectCommand = CreateProject | JoinProject | LeaveProject | AddProposal | DeleteProject
@@ -155,12 +188,11 @@ class Handlers:
     def issue(self, command: IssueNotificationLink) -> dict:
         return self.notifications.issue(self.user.address.value)
 
-    def revoke(self, command: RevokeNotifications) -> dict:
+    def revoke(self, command: RevokeNotifications) -> None:
         self.notifications.revoke(self.user.address.value)
-        return self.notifications.status(self.user.address.value)
 
 
-def account(uow: UnitOfWork, reviews: Reviews, views: Views, notifications: Notifications, *,
+def account(uow: UnitOfWork, reviews: Reviews, models: ReadModels, notifications: Notifications, *,
             actor: str, admin: str | None, private: bool, command: Command | NotificationStatus | None,
             now: float) -> dict:
     if not actor or (private and actor != admin):
@@ -168,15 +200,18 @@ def account(uow: UnitOfWork, reviews: Reviews, views: Views, notifications: Noti
     if command is not None and private != isinstance(command, ReviewProject):
         raise Forbidden
     user = User(StellarAddress(actor))
+    queries = QueryHandlers(models, actor, admin)
     if isinstance(command, NotificationStatus):
-        return notifications.status(actor)
+        return queries.execute(command)
     if isinstance(command, NotificationCommand):
         # The notification adapter owns its short-lived transactions.
-        return Handlers(uow, reviews, notifications, user, admin, now).bus().dispatch(command)
+        result = Handlers(uow, reviews, notifications, user, admin, now).bus().dispatch(command)
+        if isinstance(command, IssueNotificationLink):
+            return result
+        return queries.execute(NotificationStatus())
     with uow as transaction:
         if command is not None:
             Handlers(transaction, reviews, notifications, user, admin, now).bus().dispatch(command)
-        views.visit(actor, now)
-        result = views.dashboard() if private else views.listing(actor)
+        transaction.visit(actor, now)
         transaction.commit()
-        return result
+    return queries.execute(AdminDashboard() if private else ListProjects())

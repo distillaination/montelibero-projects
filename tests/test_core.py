@@ -15,7 +15,7 @@ from backend.bootstrap import parse_command
 from backend.application import use_cases as commands
 from backend.application.use_cases import account, Handlers
 from backend.application.ports import CommandBus
-from backend.application.ports import ProjectRepository, Reviews, Notifications, Views, UnitOfWork
+from backend.application.ports import ProjectRepository, Reviews, Notifications, ReadModels, UnitOfWork
 from backend.domain.entities import Project, Proposal, User
 from backend.domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
                                    ProjectDeleted, ProposalAdded)
@@ -124,13 +124,13 @@ class ProjectTests(unittest.TestCase):
         self.cards.save.assert_not_called()
 
     def test_admin_access_is_checked_even_without_http(self):
-        views = create_autospec(Views, instance=True)
+        views = create_autospec(ReadModels, instance=True)
         with self.assertRaises(Forbidden):
             account(create_autospec(UnitOfWork, instance=True), create_autospec(Reviews, instance=True),
                     views, create_autospec(Notifications, instance=True),
                     actor=BOB, admin=ALICE, private=True, command=None, now=100)
         views.dashboard.assert_not_called()
-        views.visit.assert_not_called()
+        views.listing.assert_not_called()
 
 
 class OutboxTests(unittest.TestCase):
@@ -562,6 +562,104 @@ class OutboxTests(unittest.TestCase):
                 parse_command(dict(action='note', id=1, body='test', version=value))
 
 
+class ProjectionTests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        config = patch.multiple(settings, DB=str(root / 'test.db'), ADMIN=ALICE,
+                                CONTACT_DIR=root, GRAPH=root / 'graph.json')
+        config.start()
+        self.addCleanup(config.stop)
+        store.init()
+        self.db = sqlite3.connect(settings.DB)
+        self.addCleanup(self.db.close)
+        self.read = store.SQLiteQueries()
+
+    def create(self):
+        from backend import bootstrap
+        return bootstrap.account(ALICE, False, dict(action='create', body='abc'))['ideas'][0]
+
+    def test_project_contributions_reviews_and_dynamic_identity(self):
+        from backend import bootstrap
+        card = self.create()
+        self.assertTrue(card['canDelete'])
+        bootstrap.account(BOB, False, dict(action='participate', id=1, join=True))
+        item = bootstrap.account(BOB, False, dict(action='note', id=1, body='text'))['ideas'][0]
+        self.assertTrue(item['joined'])
+        self.assertEqual(item['notes'][0]['body'], 'text')
+        self.assertFalse(self.read.listing(ALICE)['ideas'][0]['canDelete'])
+        settings.GRAPH.write_text(json.dumps({'nodes': [{'id': BOB, 'n': 'Bob'}]}))
+        public = bootstrap.public_list()
+        self.assertEqual(public['ideas'][0]['people'], ['Bob'])
+        self.assertNotIn('users', public)
+        self.assertNotIn('reviewed', public['ideas'][0])
+        self.assertNotIn(BOB, json.dumps(public))
+        admin = bootstrap.account(ALICE, True, dict(id=1, reviewed=True, updated=item['updated'],
+                                                    version=item['version']))
+        self.assertTrue(admin['ideas'][0]['reviewed'])
+        bob = next(u for u in admin['users'] if u['name'] == 'Bob')
+        self.assertEqual((bob['ideas'], bob['notes'], bob['joined']), (0, 1, 1))
+        bootstrap.account(BOB, False, dict(action='participate', id=1, join=False))
+        self.assertFalse(self.read.dashboard()['ideas'][0]['reviewed'])
+        self.assertEqual(self.db.execute('SELECT joined FROM admin_project_totals WHERE account=?',
+                                         (BOB,)).fetchone(), (0,))
+
+    def test_projection_failure_rolls_back_write_history_and_delivery(self):
+        self.db.execute("""CREATE TRIGGER reject_read_model BEFORE INSERT ON project_contributions
+            BEGIN SELECT RAISE(ABORT, 'projection failed'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.create()
+        for table in ('ideas', 'project_cards', 'project_contributions', 'events', 'outbox', 'visits'):
+            self.assertEqual(self.db.execute(f'SELECT count(*) FROM {table}').fetchone()[0], 0)
+
+    def test_rebuild_is_repeatable_and_keeps_history_and_delivery(self):
+        from backend import bootstrap
+        self.create()
+        bootstrap.account(BOB, False, dict(action='note', id=1, body='text'))
+        before = self.read.dashboard()
+        def snapshot():
+            return [self.db.execute('SELECT * FROM ' + table).fetchall()
+                    for table in ('events', 'outbox', 'visits', 'project_versions')]
+        original = snapshot()
+        with self.db:
+            self.db.execute('DELETE FROM project_cards')
+            self.db.execute('DELETE FROM project_contributions')
+        self.assertFalse(bootstrap.public_list()['ideas'])
+        for _ in range(2):
+            store.rebuild_projections(self.db)
+            self.assertEqual(self.read.dashboard(), before)
+            self.assertEqual(snapshot(), original)
+        self.db.execute("""CREATE TRIGGER broken_rebuild BEFORE INSERT ON project_cards
+            BEGIN SELECT RAISE(ABORT, 'rebuild failed'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.rebuild_projections(self.db)
+        self.assertEqual(self.read.dashboard(), before)
+
+    def test_delete_removes_projections_but_not_action_history(self):
+        from backend import bootstrap
+        self.create()
+        self.assertFalse(bootstrap.account(ALICE, False, dict(action='delete', id=1))['ideas'])
+        self.assertFalse(self.db.execute('SELECT * FROM project_contributions').fetchall())
+        user = self.read.dashboard()['users'][0]
+        self.assertEqual(user['ideas'], 0)
+        self.assertEqual([a['kind'] for a in user['actions']], ['delete', 'create'])
+
+    def test_query_is_read_only_and_does_not_load_write_model(self):
+        self.create()
+        query = commands.QueryHandlers(self.read, BOB, ALICE)
+        with self.assertRaises(Forbidden):
+            query.execute(commands.AdminDashboard())
+        with self.assertRaises(Forbidden):
+            commands.QueryHandlers(self.read, '', ALICE).execute(commands.NotificationStatus())
+        with self.assertRaises(sqlite3.OperationalError):
+            self.read._read(lambda db: db.execute('DELETE FROM visits'))
+        with patch.object(store.SQLiteProjectRepository, 'get', side_effect=AssertionError):
+            self.assertEqual(query.execute(commands.ListProjects())['ideas'][0]['body'], 'abc')
+        self.assertEqual(self.db.execute('SELECT account FROM visits').fetchall(), [(ALICE,)])
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self.uow = create_autospec(UnitOfWork, instance=True)
@@ -571,7 +669,7 @@ class CommandTests(unittest.TestCase):
         self.uow.projects.next_id.return_value = ProjectId(1)
         self.reviews = create_autospec(Reviews, instance=True)
         self.notifications = create_autospec(Notifications, instance=True)
-        self.views = create_autospec(Views, instance=True)
+        self.views = create_autospec(ReadModels, instance=True)
 
     def run_command(self, command, private=False):
         return account(self.uow, self.reviews, self.views, self.notifications, actor=BOB,
@@ -618,7 +716,7 @@ class CommandTests(unittest.TestCase):
             self.run_command(parse_command(dict(action='notify', op=op)))
         self.notifications.issue.assert_called_once_with(BOB)
         self.notifications.revoke.assert_called_once_with(BOB)
-        self.assertEqual(self.notifications.status.call_count, 2)
+        self.assertEqual(self.views.status.call_count, 2)
         self.uow.__enter__.assert_not_called()
 
     def test_unknown_payloads_and_boolean_flags(self):

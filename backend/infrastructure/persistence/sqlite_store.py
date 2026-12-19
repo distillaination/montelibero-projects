@@ -70,6 +70,67 @@ def init():
             FROM ideas i LEFT JOIN notes n ON n.idea=i.id GROUP BY i.id;
         """)
 
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS project_cards(
+            id INTEGER PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL,
+            benefit TEXT, created INTEGER, updated REAL NOT NULL, version INTEGER NOT NULL,
+            members_json TEXT NOT NULL, notes_json TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS cards_by_activity ON project_cards(updated DESC,id DESC);
+        CREATE TABLE IF NOT EXISTS project_contributions(
+            idea INTEGER NOT NULL, account TEXT NOT NULL, ideas INTEGER NOT NULL,
+            notes INTEGER NOT NULL, joined INTEGER NOT NULL,
+            PRIMARY KEY(idea,account)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS contributions_by_account ON project_contributions(account);
+        CREATE VIEW IF NOT EXISTS admin_project_totals AS
+            SELECT account,sum(ideas) AS ideas,sum(notes) AS notes,sum(joined) AS joined
+            FROM project_contributions GROUP BY account;
+        CREATE VIEW IF NOT EXISTS admin_reviews AS
+            SELECT c.id FROM project_cards c JOIN reviewed r
+            ON r.idea=c.id AND r.version=c.updated;
+        """)
+        rebuild_projections(db)
+
+
+def refresh_project_projections(db, key: int):
+    """Replace one project's read models from the final state of the write transaction."""
+    db.execute('DELETE FROM project_contributions WHERE idea=?', (key,))
+    db.execute('DELETE FROM project_cards WHERE id=?', (key,))
+    row = db.execute("""
+        SELECT i.id,i.author,i.body,i.benefit,i.created,a.updated,v.version
+        FROM ideas i JOIN activity a ON a.idea=i.id JOIN project_versions v ON v.idea=i.id
+        WHERE i.id=?""", (key,)).fetchone()
+    if row is None:
+        if db.execute('SELECT 1 FROM ideas WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('missing activity or project revision')
+        return
+    members = [r[0] for r in db.execute(
+        'SELECT person FROM people WHERE idea=? ORDER BY rowid', (key,))]
+    notes = db.execute(
+        'SELECT author,body,created FROM notes WHERE idea=? ORDER BY rowid', (key,)).fetchall()
+    db.execute('INSERT INTO project_cards VALUES(?,?,?,?,?,?,?,?,?)',
+               (*row, json.dumps(members), json.dumps(notes)))
+    counts = {row[1]: [1, 0, 0]}
+    for author, _, _ in notes:
+        counts.setdefault(author, [0, 0, 0])[1] += 1
+    for member in members:
+        counts.setdefault(member, [0, 0, 0])[2] += 1
+    db.executemany('INSERT INTO project_contributions VALUES(?,?,?,?,?)',
+                   [(key, actor, *values) for actor, values in counts.items()])
+
+
+def rebuild_projections(db):
+    """Atomic replacement. No history, visit or delivery side effects."""
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM project_contributions')
+        db.execute('DELETE FROM project_cards')
+        for key, in db.execute('SELECT id FROM ideas'):
+            refresh_project_projections(db, key)
+        if db.execute('SELECT count(*) FROM ideas').fetchone()[0] != db.execute(
+                'SELECT count(*) FROM project_cards').fetchone()[0]:
+            raise RuntimeError('incomplete project projection')
+
+
 def display_names():
     try:
         names={n['id']:n['n'].strip() for n in json.loads(settings.GRAPH.read_bytes())['nodes'] if n.get('n')}
@@ -79,21 +140,20 @@ def display_names():
         return names.get(a) or a[:5]+'…'+a[-4:]
     return name
 
-def listing(db,user):
-    name=display_names()
-    people={}
-    for i,a in db.execute('SELECT idea,person FROM people ORDER BY rowid'):
-        people.setdefault(i,[]).append(a)
-    notes={}
-    for i,a,b,t in db.execute('SELECT idea,author,body,created FROM notes ORDER BY rowid'):
-        notes.setdefault(i,[]).append(dict(author=name(a),body=b,created=t))
-    return dict(telegramKnown=telegram_known(user),notifyAllowed=consent.active(db,user),admin=user==settings.ADMIN,me=name(user) if user else None,ideas=[
-        dict(id=i,author=name(a),body=b,benefit=h,created=t,updated=updated,version=version,
-             notes=notes.get(i,[]),canDelete=can_delete(a, user, i in notes, people.get(i, [])),
-             people=list(map(name,people.get(i,[]))),joined=user in people.get(i,[]))
-        for i,a,b,h,t,updated,version in db.execute('''SELECT i.*,a.updated,v.version FROM ideas i
-            JOIN project_versions v ON v.idea=i.id
-            JOIN activity a ON a.idea=i.id ORDER BY a.updated DESC,i.id DESC''')])
+def listing(db, user):
+    name = display_names()
+    cards = []
+    for key, author, body, benefit, created, updated, version, members_json, notes_json in db.execute(
+            'SELECT * FROM project_cards ORDER BY updated DESC,id DESC'):
+        members = json.loads(members_json)
+        notes = [dict(author=name(a), body=b, created=t) for a, b, t in json.loads(notes_json)]
+        cards.append(dict(id=key, author=name(author), body=body, benefit=benefit, created=created,
+                          updated=updated, version=version, notes=notes,
+                          canDelete=can_delete(author, user, bool(notes), members),
+                          people=list(map(name, members)), joined=user in members))
+    return dict(telegramKnown=telegram_known(user), notifyAllowed=consent.active(db, user),
+                admin=user == settings.ADMIN, me=name(user) if user else None, ideas=cards)
+
 
 def snapshot(filename,lifetime):
     p=settings.CONTACT_DIR/filename
@@ -113,9 +173,9 @@ def telegram_known(user):
 
 def dashboard(db):
     result=listing(db,settings.ADMIN)
-    versions=dict(db.execute('SELECT idea,version FROM reviewed'))
+    reviewed={row[0] for row in db.execute('SELECT id FROM admin_reviews')}
     for item in result['ideas']:
-        item['reviewed']=versions.get(item['id'])==item['updated']
+        item['reviewed']=item['id'] in reviewed
     name=display_names()
     users={}
     def profile(account):
@@ -125,12 +185,8 @@ def dashboard(db):
         return users[account]
     for account,first,last in db.execute('SELECT * FROM visits'):
         profile(account).update(first=first,last=last)
-    # Live totals include pre-migration records. Only reconstruct dated actions.
-    for account,kind in db.execute('''
-            SELECT author,'ideas' FROM ideas
-            UNION ALL SELECT author,'notes' FROM notes
-            UNION ALL SELECT person,'joined' FROM people'''):
-        profile(account)[kind]+=1
+    for account,ideas,notes,joined in db.execute('SELECT * FROM admin_project_totals'):
+        profile(account).update(ideas=ideas,notes=notes,joined=joined)
     for account,kind,i,at in db.execute('SELECT * FROM events ORDER BY at DESC,rowid DESC'):
         profile(account)['actions'].append(dict(kind=kind,id=i,at=at))
     public=snapshot('public.json',86400)
@@ -260,6 +316,10 @@ class SQLiteUnitOfWork:
         self.projects = SQLiteProjectRepository(self.db, self._stage)
         return self
 
+    def visit(self, actor: str, at: float) -> None:
+        self.db.execute("""INSERT INTO visits VALUES(?,?,?) ON CONFLICT(account)
+                           DO UPDATE SET last=excluded.last""", (actor, at, at))
+
     def _stage(self, project, changes):
         self._batches.append((project, changes))
 
@@ -275,6 +335,8 @@ class SQLiteUnitOfWork:
         for _, changes in self._batches:
             for event in changes:
                 self._record(event)
+        for key in dict.fromkeys(project.id.value for project, _ in self._batches):
+            refresh_project_projections(self.db, key)
         self.db.commit()
         self._active = False
         for project, changes in self._batches:
@@ -305,19 +367,26 @@ class SQLiteReviews:
             self.db.execute('DELETE FROM reviewed WHERE idea=?', (key,))
 
 
-class SQLiteViews:
-    def __init__(self, db: sqlite3.Connection):
-        self.db = db
+class SQLiteQueries:
+    """Read each response from one consistent, read-only snapshot."""
 
-    def visit(self, actor: str, at: float) -> None:
-        self.db.execute('''INSERT INTO visits VALUES(?,?,?) ON CONFLICT(account)
-                           DO UPDATE SET last=excluded.last''', (actor, at, at))
+    def _read(self, query, *args):
+        from pathlib import Path
+        uri = Path(settings.DB).resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db, db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            return query(db, *args)
 
     def listing(self, actor: str) -> dict:
-        return listing(self.db, actor)
+        return self._read(listing, actor)
 
     def dashboard(self) -> dict:
-        return dashboard(self.db)
+        return self._read(dashboard)
+
+    def status(self, actor: str) -> dict:
+        return self._read(lambda db: dict(allowed=consent.active(db, actor),
+                                          telegramKnown=telegram_known(actor)))
 
 
 class SQLiteNotifications:
@@ -329,9 +398,6 @@ class SQLiteNotifications:
 
     def revoke(self, actor: str) -> None:
         consent.revoke(self.db, actor)
-
-    def status(self, actor: str) -> dict:
-        return dict(allowed=consent.active(self.db, actor), telegramKnown=telegram_known(actor))
 
 
 _EVENT_TYPES = {cls.kind: cls for cls in (
@@ -466,15 +532,19 @@ def _main():
     import argparse
     from pathlib import Path
 
-    parser = argparse.ArgumentParser(description='Inspect and retry failed project deliveries')
+    parser = argparse.ArgumentParser(description='Maintain project projections and failed deliveries')
     actions = parser.add_subparsers(dest='action', required=True)
+    actions.add_parser('rebuild-projections')
     actions.add_parser('dead-letters')
     actions.add_parser('requeue').add_argument('delivery_id')
     args = parser.parse_args()
     mode = 'ro' if args.action == 'dead-letters' else 'rw'
     uri = Path(settings.DB).resolve().as_uri() + '?mode=' + mode
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        if args.action == 'dead-letters':
+        if args.action == 'rebuild-projections':
+            rebuild_projections(db)
+            print('Rebuilt', db.execute('SELECT count(*) FROM project_cards').fetchone()[0], 'cards')
+        elif args.action == 'dead-letters':
             db.row_factory = sqlite3.Row
             for row in db.execute('SELECT delivery_id,subscriber,kind,attempts,failed_at,error_type '
                                   'FROM dead_letters ORDER BY failed_at,delivery_id'):

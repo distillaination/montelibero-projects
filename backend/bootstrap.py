@@ -34,9 +34,8 @@ def start() -> None:
 
 
 def public_list() -> dict:
-    with closing(sqlite3.connect(settings.DB)) as db, db:
-        db.execute('BEGIN')
-        return sqlite_store.SQLiteViews(db).listing('')
+    queries = application.QueryHandlers(sqlite_store.SQLiteQueries(), '', settings.ADMIN)
+    return queries.execute(application.ListProjects())
 
 
 def parse_command(payload: dict | None, private: bool = False) -> application.Command | application.NotificationStatus | None:
@@ -77,6 +76,6 @@ def account(actor: str, private: bool, command: dict | None) -> dict:
     with closing(sqlite3.connect(settings.DB)) as db, db:
         return application.account(
             sqlite_store.SQLiteUnitOfWork(db, bus), sqlite_store.SQLiteReviews(db),
-            sqlite_store.SQLiteViews(db), sqlite_store.SQLiteNotifications(db),
+            sqlite_store.SQLiteQueries(), sqlite_store.SQLiteNotifications(db),
             actor=actor, private=private, admin=settings.ADMIN, command=request, now=time.time(),
         )
