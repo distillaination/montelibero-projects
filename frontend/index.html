@@ -5,18 +5,14 @@
 <link rel="stylesheet" href="style.css"><script defer src="app.js"></script>
 </head><body>
 <header><a href="/" class="brand"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M1 22 10 5l6 11 6-11 9 17-5 5-4-10-6 11-6-11-4 10Z"/></svg>Синаполис</a>
-<a id="login" href="/gate/login?next=%2Fprojects%2F">Войти через Stellar</a></header>
+<a id="login" href="/gate/login?next=%2Fprojects%2F">Войти через Stellar</a>
+<div id="accountMenu" hidden>
+<button id="accountButton" aria-expanded="false" aria-controls="accountLinks" type="button"><span id="accountName"></span><span aria-hidden="true">⌄</span></button>
+<nav id="accountLinks" aria-label="Меню пользователя" hidden>
+<a id="profileLink" href="/projects/profile/">Мой профиль</a>
+<a id="logout" href="/gate/logout">Выйти</a>
+</nav></div></header>
 <main>
-<details id="profile" hidden>
-<summary>Мой профиль</summary>
-<p id="profileName"></p><small id="userId"></small>
-<h2>Уведомления в Telegram</h2>
-<p>О новых делах и изменениях, не чаще раза в сутки. Рассылка пока не запущена.</p>
-<p id="permission" role="status"></p>
-<button type="button" class="light" id="subscription"></button>
-<a id="botLink" hidden rel="noopener noreferrer" target="_blank">Подписаться через MonteNetBot</a>
-<p id="linkInfo" hidden>Ссылка действует 10 минут. Запуск бота по ней сразу включает подписку, если в боте подтверждён тот же счёт Stellar. Администратор увидит отметку о подписке.</p>
-</details>
 <h1>Общие дела<br>Монтелиберо</h1>
 <p class="intro">Предложите идею для движения или присоединитесь к делу, которое вам интересно.</p>
 <div class="bar"><h2>Предложения <span id="count"></span></h2>

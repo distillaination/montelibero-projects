@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Мой профиль · Общие дела Монтелиберо</title>
+<link rel="stylesheet" href="/projects/style.css"><script defer src="/projects/app.js"></script>
+</head><body>
+<header><a href="/" class="brand"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M1 22 10 5l6 11 6-11 9 17-5 5-4-10-6 11-6-11-4 10Z"/></svg>Синаполис</a>
+<a id="login" href="/gate/login?next=%2Fprojects%2Fprofile%2F" hidden>Войти через Stellar</a>
+<div id="accountMenu" hidden>
+<button id="accountButton" aria-expanded="false" aria-controls="accountLinks" type="button"><span id="accountName"></span><span aria-hidden="true">⌄</span></button>
+<nav id="accountLinks" aria-label="Меню пользователя" hidden>
+<a id="profileLink" aria-current="page" href="/projects/profile/">Мой профиль</a>
+<a id="logout" href="/gate/logout">Выйти</a>
+</nav></div></header>
+<main class="profilePage">
+<a id="backToProjects" href="/projects/">← Общие дела</a>
+<h1>Мой профиль</h1>
+<p id="error" role="alert" hidden></p>
+<div id="profile" hidden>
+<section class="profileBox">
+<h2 id="profileName"></h2>
+<dl><dt>Дата регистрации</dt><dd id="registered"></dd>
+<dt>Идентификатор пользователя</dt><dd id="userId"></dd></dl>
+</section>
+<section class="profileBox">
+<h2>Уведомления в Telegram</h2>
+<p>О новых делах и изменениях, не чаще раза в сутки. Рассылка пока не запущена.</p>
+<p id="permission" role="status"></p>
+<button type="button" class="light" id="subscription"></button>
+<a id="botLink" hidden rel="noopener noreferrer" target="_blank">Подписаться через MonteNetBot</a>
+<p id="linkInfo" hidden>Ссылка действует 10 минут. Запуск бота по ней сразу включает подписку, если в боте подтверждён тот же счёт Stellar. Администратор увидит отметку о подписке.</p>
+</section>
+</div>
+<noscript>Для просмотра профиля включите JavaScript.</noscript>
+</main></body></html>

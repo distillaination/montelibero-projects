@@ -19,6 +19,7 @@ ASSETS = {
     '': ('index.html', 'text/html'),
     'app.js': ('app.js', 'text/javascript'),
     'style.css': ('style.css', 'text/css'),
+    'profile': ('profile.html', 'text/html'),
     'admin': ('admin.html', 'text/html'),
     'admin/ui.js': ('admin.js', 'text/javascript'),
     'admin/ui.css': ('admin.css', 'text/css'),
@@ -40,6 +41,8 @@ def identity(request: Request, private: bool) -> str:
 @get(['/' + key for key in ASSETS])
 async def asset(request: Request) -> Response:
     key = request.url.path.strip('/').partition('/')[2].rstrip('/')
+    if key == 'profile':
+        identity(request, False)
     if key.startswith('admin'):
         identity(request, True)
     name, mime = ASSETS[key]

@@ -38,10 +38,20 @@ footer span{flex:1 1 220px}
 .link:hover{background:transparent;text-decoration:underline}
 .remove{color:#993d30}
 
-#profile{background:white;border:1px solid var(--line);border-radius:14px;padding:14px 18px;overflow-wrap:anywhere}
-#profile summary{cursor:pointer;color:var(--green);font-weight:600}
-#profile h2{margin-top:20px}
-#profile button,#profile a{margin:12px 12px 4px 0}
-#profile a{display:inline-block;font-weight:600}
-#profile [hidden]{display:none}
-#profile small,#linkInfo{font-size:14px;color:var(--grey)}
+#accountMenu{position:relative;max-width:55%;min-width:0}
+#accountButton{display:flex;align-items:center;gap:8px;max-width:100%;padding:10px 12px;color:var(--green);background:#e5f1eb}
+#accountName{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#accountButton[aria-expanded=true] span:last-child{transform:rotate(180deg)}
+#accountLinks{position:absolute;z-index:5;right:0;top:calc(100% + 6px);width:min(252px,88vw);padding:6px;border:1px solid var(--line);border-radius:14px;background:white;box-shadow:0 10px 32px #16393520}
+#accountLinks a{display:block;padding:12px;border-radius:9px;text-decoration:none;font-weight:600}
+#accountLinks a:hover,#accountLinks a:focus-visible,#accountLinks a[aria-current]{background:#e5f1eb}
+#accountLinks #logout{color:#993d30}
+.profilePage{max-width:680px;padding-top:20px}
+.profilePage h1{font-size:clamp(36px,6vw,52px);margin:26px 0}
+.profileBox{background:white;border:1px solid var(--line);border-radius:18px;padding:clamp(18px,4vw,28px);margin-top:16px;overflow-wrap:anywhere}
+.profileBox dl{margin:0}
+.profileBox dt,#linkInfo{margin:16px 0 2px;color:var(--grey);font-size:14px}
+.profileBox dd{margin:0}
+#userId{font:14px/1.5 monospace}
+#profile button,#profile a{margin:14px 12px 4px 0}
+#profile a:not([hidden]){display:inline-block;font-weight:600}

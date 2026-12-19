@@ -63,25 +63,34 @@ function additions(card,item){
   };
   card.append(actions,editor);
 }
-function render(data){
+const accountButton=$('accountButton'),accountLinks=$('accountLinks');
+function menu(open){
+  accountLinks.hidden=!open;
+  accountButton.setAttribute('aria-expanded',String(open));
+}
+accountButton.onclick=()=>menu(accountLinks.hidden);
+document.addEventListener('click',e=>{if(!$('accountMenu').contains(e.target))menu(false)});
+document.addEventListener('focusin',e=>{if(!$('accountMenu').contains(e.target))menu(false)});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&!accountLinks.hidden){menu(false);accountButton.focus()}
+});
+window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+function renderAccount(data){
   me=data.me;
-  $('profile').hidden=!data.profile;
-  if(data.profile){
-    $('profileName').textContent=me+' · Регистрация '+new Date(data.profile.registeredAt*1000).toLocaleDateString('ru');
-    $('userId').textContent='ID · '+data.profile.userId;
-    showSubscription(data.notifyAllowed);
-  }
+  menu(false);
+  $('accountMenu').hidden=!me;
+  login.hidden=!!me;
+  $('accountName').textContent=me||'';
   $('adminLink')?.remove();
   if(data.admin){
     const link=node('a','Панель администратора');
     link.id='adminLink';
-    link.href='admin/';
-    login.before(link);
+    link.href='/projects/admin/';
+    $('logout').before(link);
   }
-  if(me){
-    login.textContent=me+' · Выйти';
-    login.href='/gate/logout';
-  }
+}
+function render(data){
+  renderAccount(data);
   $('count').textContent=data.ideas.length;
   const list=$('list');
   list.replaceChildren();
@@ -110,10 +119,10 @@ async function load(payload){
   $('error').hidden=true;
   document.querySelectorAll('button').forEach(b=>b.disabled=true);
   try{
-    let res=await fetch('account',payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{redirect:'manual'});
+    let res=await fetch('/projects/account',payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{redirect:'manual'});
     if(!payload && !res.ok) res=await fetch('list');
     if(payload && res.status===409){
-      const fresh=await fetch('account',{cache:'no-store',redirect:'manual'});
+      const fresh=await fetch('/projects/account',{cache:'no-store',redirect:'manual'});
       if(fresh.ok){
         render(await fresh.json());
         throw Error('refreshed');
@@ -149,7 +158,7 @@ async function subscription(op){
   checking=true;
   $('subscription').disabled=true;
   try{
-    const response=await fetch('account',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},
+    const response=await fetch('/projects/account',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({action:'notify',op})});
     if(!response.ok)throw Error();
     const result=await response.json();
@@ -164,15 +173,38 @@ async function subscription(op){
     $('permission').textContent='Не удалось проверить подписку. Обновите страницу.';
   }finally{checking=false;$('subscription').disabled=false}
 }
-$('subscription').onclick=()=>subscription(subscribed?'revoke':'link');
-window.addEventListener('focus',()=>{if($('profile').open)subscription('status')});
-$('new').onclick=()=>me?toggle(form.hidden):login.click();
-$('cancel').onclick=()=>toggle(false);
-$('body').oninput=()=>$('body').setCustomValidity('');
-form.onsubmit=e=>{
-  e.preventDefault();
-  const body=$('body').value.trim();
-  if(!body){$('body').setCustomValidity('Опишите дело.');form.reportValidity();return}
-  load({action:'create',body,benefit:$('benefit').value.trim()});
-};
-load();
+async function loadProfile(){
+  try{
+    const response=await fetch('/projects/account',{redirect:'manual',cache:'no-store'});
+    if(!response.ok)throw Error();
+    const data=await response.json();
+    if(!data.profile)throw Error();
+    renderAccount(data);
+    $('profileName').textContent=me;
+    $('registered').textContent=new Date(data.profile.registeredAt*1000).toLocaleDateString('ru',
+      {day:'numeric',month:'long',year:'numeric'});
+    $('userId').textContent=data.profile.userId;
+    showSubscription(data.notifyAllowed);
+    $('profile').hidden=false;
+  }catch{
+    login.hidden=false;
+    $('error').textContent='Не удалось загрузить профиль. Проверьте вход через Stellar.';
+    $('error').hidden=false;
+  }
+}
+if($('profile')){
+  $('subscription').onclick=()=>subscription(subscribed?'revoke':'link');
+  window.addEventListener('focus',()=>subscription('status'));
+  loadProfile();
+}else{
+  $('new').onclick=()=>me?toggle(form.hidden):login.click();
+  $('cancel').onclick=()=>toggle(false);
+  $('body').oninput=()=>$('body').setCustomValidity('');
+  form.onsubmit=e=>{
+    e.preventDefault();
+    const body=$('body').value.trim();
+    if(!body){$('body').setCustomValidity('Опишите дело.');form.reportValidity();return}
+    load({action:'create',body,benefit:$('benefit').value.trim()});
+  };
+  load();
+}

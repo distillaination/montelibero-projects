@@ -39,14 +39,27 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.set_default_timeout(4000)
     page.goto(url)
     page.wait_for_selector('#new:enabled')
-    assert not page.locator('#profile').is_visible()
+    assert not page.locator('#profile').count()
+    assert not page.locator('#accountButton').is_visible()
+    for path in ('profile','profile/'):
+        assert page.request.get(url+path).status==401
     page.set_extra_http_headers({'X-Auth-Account':a})
     for known in [False,True]:
         (settings.CONTACT_DIR/'known.json').write_text(json.dumps({a:known}))
         page.reload()
-        page.wait_for_selector('#profile summary')
-        assert not page.locator('#subscription').is_visible()
-    page.click('#profile summary')
+        page.wait_for_selector('#accountButton')
+        assert not page.locator('#subscription').count()
+    page.click('#accountButton')
+    assert page.locator('#profileLink').is_visible()
+    assert page.locator('#logout').get_attribute('href')=='/gate/logout'
+    page.keyboard.press('Escape')
+    assert not page.locator('#accountLinks').is_visible()
+    page.click('#accountButton')
+    page.click('#profileLink')
+    page.wait_for_url(url+'profile/')
+    page.wait_for_selector('#profile:visible')
+    assert len(page.inner_text('#userId'))==36
+    assert not page.locator('#list').count()
     page.click('#subscription')
     page.wait_for_selector('#botLink:visible')
     href=page.locator('#botLink').get_attribute('href')
@@ -70,7 +83,8 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
         db.execute('UPDATE notify_links SET expires=0')
         db.commit()
         assert reply('check',[a])=='expired'
-    page.click('#profile summary')
+    page.click('#backToProjects')
+    page.wait_for_selector('#new:enabled')
     print('PASS: private profile, one-step Telegram subscription, mismatch, replay and revoke')
     page.click('#new')
     page.fill('#body','<b>Предложение</b>')
@@ -144,6 +158,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     assert page.request.post(url+'admin/data',headers={'X-Auth-Account':a,'Origin':settings.ORIGIN},data={'id':1}).status==403
     page.set_extra_http_headers({'X-Auth-Account':settings.ADMIN})
     page.goto(settings.ORIGIN+'/projects/')
+    page.click('#accountButton')
     page.click('#adminLink')
     page.wait_for_selector('article')
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
