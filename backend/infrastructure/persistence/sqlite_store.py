@@ -190,10 +190,13 @@ class SQLiteCards:
             self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)', (key, at))
         self.db.execute('INSERT INTO events VALUES(?,?,?,?)', (actor, event.kind, key, at))
 
+        fields = asdict(event)
+        fields['event_id'] = str(event.event_id)
+        payload = json.dumps(fields)
         for name in self.bus.recipients(event):
             self.db.execute(
                 'INSERT INTO outbox(subscriber,delivery_id,kind,payload) VALUES(?,?,?,?)',
-                (name, uuid.uuid4().hex, event.kind, json.dumps(asdict(event))))
+                (name, uuid.uuid4().hex, event.kind, payload))
 
     def version(self, key: int) -> float | None:
         row = self.db.execute('SELECT updated FROM activity WHERE idea=?', (key,)).fetchone()
@@ -242,6 +245,11 @@ _log = logging.getLogger('uvicorn.error')
 
 def decode_event(kind, payload):
     fields = json.loads(payload)
+    if 'event_id' in fields:
+        fields['event_id'] = uuid.UUID(fields['event_id'])
+    else:
+        # Legacy rows share the original serialized payload across subscribers.
+        fields['event_id'] = uuid.uuid5(uuid.NAMESPACE_URL, f'montelibero-projects:{kind}:{payload}')
     fields['project_id'] = ProjectId(**fields['project_id'])
     fields['actor'] = StellarAddress(**fields['actor'])
     if kind == ProjectCreated.kind:

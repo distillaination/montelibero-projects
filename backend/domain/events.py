@@ -1,6 +1,7 @@
 """Changes accepted by a project. No persistence or delivery side effects."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
+from uuid import UUID, uuid4
 
 from .value_objects import ProjectDescription, ProjectId, StellarAddress
 
@@ -11,6 +12,8 @@ class ProjectEvent:
     actor: StellarAddress
     at: float
     kind: ClassVar[str]
+    # Preserve positional constructors and existing domain value comparisons.
+    event_id: UUID = field(default_factory=uuid4, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)

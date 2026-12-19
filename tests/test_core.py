@@ -1,4 +1,6 @@
 """Run without third-party packages, HTTP or persistent data."""
+import json
+from uuid import UUID
 import sqlite3
 import tempfile
 from unittest.mock import patch
@@ -162,6 +164,7 @@ class OutboxTests(unittest.TestCase):
         with patch.object(store.time, 'time', return_value=10**11):
             self.assertTrue(store.deliver_one(self.writer, 'slow', self.record))
             self.assertEqual(self.seen[0], self.seen[2])
+            self.assertEqual(self.seen[2][1].event_id, self.created.event_id)
             self.assertTrue(store.deliver_one(self.writer, 'slow', self.record))
             self.assertEqual(self.seen[3][1], joined)
 
@@ -184,3 +187,26 @@ class OutboxTests(unittest.TestCase):
         while store.deliver_one(self.reader, 'all', workers['all']):
             pass
         self.assertEqual([event for _, event in self.seen], events)
+        self.assertEqual([e.event_id for _, e in self.seen], [e.event_id for e in events])
+        self.assertEqual(len({e.event_id for e in events}), len(events))
+
+    def test_event_uuid_shared_across_subscribers_only(self):
+        other = ProjectCreated(self.key, self.actor, 1, self.created.description)
+        self.assertIsInstance(self.created.event_id, UUID)
+        self.assertEqual(self.created.event_id.version, 4)
+        self.assertNotEqual(other.event_id, self.created.event_id)
+        for name in ('a', 'b'):
+            self.bus.subscribe(name, ProjectCreated, self.record)
+        with self.writer:
+            self.cards.save(self.created)
+        for name in ('a', 'b'):
+            self.assertTrue(store.deliver_one(self.reader, name, self.record))
+        self.assertNotEqual(self.seen[0][0], self.seen[1][0])
+        self.assertEqual([e.event_id for _, e in self.seen], [self.created.event_id] * 2)
+
+    def test_legacy_payload_keeps_stable_identity(self):
+        payload = json.dumps(dict(project_id=dict(value=1), actor=dict(value=ALICE), at=1))
+        first = store.decode_event('join', payload)
+        self.assertEqual(first.event_id.version, 5)
+        self.assertEqual(first.event_id, store.decode_event('join', payload).event_id)
+        self.assertNotEqual(first.event_id, store.decode_event('leave', payload).event_id)
