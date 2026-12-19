@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import uvicorn
 from litestar.response import Redirect, Response
 
-from . import settings
+from . import settings, bootstrap
 from .infrastructure.persistence import sqlite_store
 from .server import create_app
 
@@ -38,4 +38,5 @@ if __name__ == '__main__':
         settings.CONTACT_DIR = Path(folder)
         settings.GRAPH = Path(folder) / 'graph.json'
         sqlite_store.init()
+        bootstrap.bus.start(sqlite_store.launch_worker)
         uvicorn.run(preview(), host='127.0.0.1', port=18763, proxy_headers=False)

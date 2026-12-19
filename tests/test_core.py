@@ -1,4 +1,11 @@
-"""Run without third-party packages, HTTP or database fixtures."""
+"""Run without third-party packages, HTTP or persistent data."""
+import sqlite3
+import tempfile
+from unittest.mock import patch
+from backend import settings
+from backend.application.ports import EventBus
+from backend.domain.events import ProjectEvent
+from backend.infrastructure.persistence import sqlite_store as store
 import unittest
 from unittest.mock import create_autospec
 
@@ -97,3 +104,83 @@ class ProjectTests(unittest.TestCase):
                     actor=BOB, admin=ALICE, private=True, command=None, now=100)
         views.dashboard.assert_not_called()
         views.visit.assert_not_called()
+
+
+class OutboxTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        override = patch.object(settings, 'DB', folder.name + '/test.db')
+        override.start()
+        self.addCleanup(override.stop)
+        store.init()
+        self.writer = sqlite3.connect(settings.DB)
+        self.addCleanup(self.writer.close)
+        self.reader = sqlite3.connect(settings.DB)
+        self.addCleanup(self.reader.close)
+        self.bus = EventBus()
+        self.cards = store.SQLiteCards(self.writer, self.bus)
+        self.key = ProjectId(1)
+        self.actor = StellarAddress(ALICE)
+        self.created = ProjectCreated(self.key, self.actor, 1, ProjectDescription('тест', 'польза'))
+        self.seen = []
+
+    def record(self, token, event):
+        self.seen.append((token, event))
+
+    def test_commit_rollback_and_duplicate_create(self):
+        self.bus.subscribe('a', ProjectCreated, self.record)
+        self.cards.save(self.created)
+        self.assertFalse(store.deliver_one(self.reader, 'a', self.record))
+        self.writer.rollback()
+        self.assertFalse(store.deliver_one(self.reader, 'a', self.record))
+        with self.writer:
+            self.cards.save(self.created)
+            self.cards.save(self.created)
+        self.assertTrue(store.deliver_one(self.reader, 'a', self.record))
+        self.assertEqual(self.seen[0][1], self.created)
+        self.assertFalse(store.deliver_one(self.reader, 'a', self.record))
+
+    def test_failed_subscriber_restarts_with_same_id_and_keeps_order(self):
+        def fail(token, event):
+            self.record(token, event)
+            raise RuntimeError()
+
+        self.bus.subscribe('slow', ProjectEvent, fail)
+        self.bus.subscribe('fast', ParticipantJoined, self.record)
+        joined = ParticipantJoined(self.key, self.actor, 2)
+        with self.writer:
+            self.cards.save(self.created)
+            self.cards.save(joined)
+        with self.assertLogs('uvicorn.error', level='WARNING'):
+            self.assertFalse(store.deliver_one(self.reader, 'slow', fail))
+        self.assertFalse(store.deliver_one(self.reader, 'slow', self.record))
+        self.assertTrue(store.deliver_one(self.reader, 'fast', self.record))
+        self.assertEqual(self.seen[1][1], joined)
+        self.assertFalse(store.deliver_one(self.reader, 'fast', self.record))
+        store.init()
+        with patch.object(store.time, 'time', return_value=10**11):
+            self.assertTrue(store.deliver_one(self.writer, 'slow', self.record))
+            self.assertEqual(self.seen[0], self.seen[2])
+            self.assertTrue(store.deliver_one(self.writer, 'slow', self.record))
+            self.assertEqual(self.seen[3][1], joined)
+
+    def test_round_trip_and_subscription_lifecycle(self):
+        self.bus.subscribe('all', ProjectEvent, self.record)
+        with self.assertRaises(ValueError):
+            self.bus.subscribe('all', ParticipantLeft, self.record)
+        workers = {}
+        self.bus.start(workers.__setitem__)
+        with self.assertRaises(RuntimeError):
+            self.bus.subscribe('late', ProjectEvent, self.record)
+        events = [self.created, ParticipantJoined(self.key, self.actor, 2),
+                  ParticipantLeft(self.key, self.actor, 3),
+                  ProjectDeleted(self.key, self.actor, 4),
+                  ProjectCreated(ProjectId(2), self.actor, 5, ProjectDescription('два')),
+                  ProposalAdded(ProjectId(2), self.actor, 6, 'текст')]
+        with self.writer:
+            for event in events:
+                self.cards.save(event)
+        while store.deliver_one(self.reader, 'all', workers['all']):
+            pass
+        self.assertEqual([event for _, event in self.seen], events)

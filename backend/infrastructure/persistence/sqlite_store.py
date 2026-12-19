@@ -1,10 +1,15 @@
 """SQLite persistence and read models for the public and administrative views."""
 import json
+import logging
+import threading
+import uuid
+from dataclasses import asdict
 import sqlite3
 import time
 from contextlib import closing
 
 from ... import settings
+from ...application.ports import EventBus, EventHandler
 from ..integrations import consent
 from ...domain.entities import Participation, Project, Proposal, User, require_deletable
 from ...domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
@@ -33,6 +38,11 @@ def init():
             author TEXT, body TEXT, created INTEGER, UNIQUE(idea,author,body));
         CREATE TABLE IF NOT EXISTS retired(id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS visits(account TEXT PRIMARY KEY, first REAL, last REAL);
+        CREATE TABLE IF NOT EXISTS outbox(
+            seq INTEGER PRIMARY KEY, subscriber TEXT NOT NULL, delivery_id TEXT UNIQUE NOT NULL,
+            kind TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            retry_at REAL NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS outbox_fifo ON outbox(subscriber, seq);
         CREATE TABLE IF NOT EXISTS events(account TEXT, action TEXT, idea INTEGER, at REAL);
         CREATE INDEX IF NOT EXISTS events_by_user ON events(account,at);
         BEGIN IMMEDIATE;
@@ -127,7 +137,8 @@ def dashboard(db):
 
 
 class SQLiteCards:
-    def __init__(self, db: sqlite3.Connection):
+    def __init__(self, db: sqlite3.Connection, bus: EventBus):
+        self.bus = bus
         self.db = db
 
     def load(self, key: ProjectId) -> Project | None:
@@ -179,6 +190,11 @@ class SQLiteCards:
             self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)', (key, at))
         self.db.execute('INSERT INTO events VALUES(?,?,?,?)', (actor, event.kind, key, at))
 
+        for name in self.bus.recipients(event):
+            self.db.execute(
+                'INSERT INTO outbox(subscriber,delivery_id,kind,payload) VALUES(?,?,?,?)',
+                (name, uuid.uuid4().hex, event.kind, json.dumps(asdict(event))))
+
     def version(self, key: int) -> float | None:
         row = self.db.execute('SELECT updated FROM activity WHERE idea=?', (key,)).fetchone()
         return row[0] if row else None
@@ -217,3 +233,55 @@ class SQLiteNotifications:
 
     def status(self, actor: str) -> dict:
         return dict(allowed=consent.active(self.db, actor), telegramKnown=telegram_known(actor))
+
+
+_EVENT_TYPES = {cls.kind: cls for cls in (
+    ProjectCreated, ParticipantJoined, ParticipantLeft, ProposalAdded, ProjectDeleted)}
+_log = logging.getLogger('uvicorn.error')
+
+
+def decode_event(kind, payload):
+    fields = json.loads(payload)
+    fields['project_id'] = ProjectId(**fields['project_id'])
+    fields['actor'] = StellarAddress(**fields['actor'])
+    if kind == ProjectCreated.kind:
+        fields['description'] = ProjectDescription(**fields['description'])
+    return _EVENT_TYPES[kind](**fields)
+
+
+def deliver_one(db, name: str, handler: EventHandler) -> bool:
+    """Single consumer per name. Never hold a transaction during a callback."""
+    row = db.execute(
+        'SELECT delivery_id,kind,payload,attempts,retry_at FROM outbox '
+        'WHERE subscriber=? ORDER BY seq LIMIT 1', (name,)).fetchone()
+    if not row or row[4] > time.time():
+        return False
+    delivery_id, kind, payload, attempts, _ = row
+    try:
+        handler(delivery_id, decode_event(kind, payload))
+    except Exception as error:
+        delay = min(300, 2 ** min(attempts, 9))
+        _log.warning('Delivery %s to %s failed (%s), retry in %ds',
+                     delivery_id, name, type(error).__name__, delay)
+        with db:
+            db.execute('UPDATE outbox SET attempts=attempts+1,retry_at=? WHERE delivery_id=?',
+                       (time.time() + delay, delivery_id))
+        return False
+    with db:
+        db.execute('DELETE FROM outbox WHERE delivery_id=?', (delivery_id,))
+    return True
+
+
+def launch_worker(name: str, handler: EventHandler):
+    def run():
+        while True:
+            try:
+                with closing(sqlite3.connect(settings.DB)) as db:
+                    while True:
+                        if not deliver_one(db, name, handler):
+                            time.sleep(1)
+            except sqlite3.Error as error:
+                _log.error('Outbox %s unavailable (%s)', name, type(error).__name__)
+                time.sleep(5)
+
+    threading.Thread(target=run, name='outbox-' + name, daemon=True).start()
