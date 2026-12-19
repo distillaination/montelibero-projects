@@ -1,5 +1,5 @@
 """Typed commands, request-scoped handlers and transaction boundaries."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..domain.entities import Project, Proposal, User
 from ..domain.exceptions import Conflict, Forbidden, Invalid
@@ -13,36 +13,47 @@ class CreateProject(CommandMessage):
 
 
 @dataclass(frozen=True)
-class JoinProject(CommandMessage):
+class ExistingProjectCommand(CommandMessage):
     project_id: ProjectId
+    expected_version: int | None = field(default=None, kw_only=True)
+
+    def __post_init__(self):
+        value = self.expected_version
+        if value is not None and (type(value) is not int or not 0 < value < 2**63):
+            raise Invalid
 
 
 @dataclass(frozen=True)
-class LeaveProject(CommandMessage):
-    project_id: ProjectId
+class JoinProject(ExistingProjectCommand):
+    pass
 
 
 @dataclass(frozen=True)
-class AddProposal(CommandMessage):
-    project_id: ProjectId
+class LeaveProject(ExistingProjectCommand):
+    pass
+
+
+@dataclass(frozen=True)
+class AddProposal(ExistingProjectCommand):
     body: str
 
     def __post_init__(self):
+        super().__post_init__()
         object.__setattr__(self, 'body', text(self.body, 1000))
 
 
 @dataclass(frozen=True)
-class DeleteProject(CommandMessage):
-    project_id: ProjectId
+class DeleteProject(ExistingProjectCommand):
+    pass
 
 
 @dataclass(frozen=True)
-class ReviewProject(CommandMessage):
-    project_id: ProjectId
+class ReviewProject(ExistingProjectCommand):
     updated: float
     reviewed: bool
 
     def __post_init__(self):
+        super().__post_init__()
         if type(self.reviewed) is not bool:
             raise Invalid
         if type(self.updated) not in (int, float):
@@ -90,9 +101,10 @@ class Handlers:
         commands.register(RevokeNotifications, self.revoke)
         return commands
 
-    def _get(self, key: ProjectId) -> Project:
-        project = self.uow.projects.get(key)
-        if project is None:
+    def _get(self, command: ExistingProjectCommand) -> Project:
+        project = self.uow.projects.get(command.project_id)
+        if project is None or (command.expected_version is not None
+                               and command.expected_version != project.version):
             raise Conflict
         return project
 
@@ -109,29 +121,31 @@ class Handlers:
         self._save(Project.create(self.uow.projects.next_id(), self.user, command.description, self.now))
 
     def join(self, command: JoinProject) -> None:
-        project = self._get(command.project_id)
+        project = self._get(command)
         project.join(self.user, self.now)
         self._save(project)
 
     def leave(self, command: LeaveProject) -> None:
-        project = self._get(command.project_id)
+        project = self._get(command)
         project.leave(self.user, self.now)
         self._save(project)
 
     def propose(self, command: AddProposal) -> None:
-        project = self._get(command.project_id)
+        project = self._get(command)
         self._check_limit('note')
         project.add_proposal(Proposal(self.user, command.body), self.now)
         self._save(project)
 
     def delete(self, command: DeleteProject) -> None:
-        project = self._get(command.project_id)
+        project = self._get(command)
         project.delete(self.user, self.now)
         self._save(project)
 
     def review(self, command: ReviewProject) -> None:
         if self.user.address.value != self.admin:
             raise Forbidden
+        if command.expected_version is not None:
+            self._get(command)
         key = command.project_id.value
         version = self.reviews.version(key)
         if version is None or command.updated != version:

@@ -100,6 +100,19 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.wait_for_selector('text=Пока никто не записался')
     page.click('.actions .link')
     page.fill('article textarea','<b>Уточнение</b>')
+    other=page.context.new_page()
+    other.set_extra_http_headers({'X-Auth-Account':a})
+    other.goto(url)
+    other.click('text=Готов участвовать')
+    other.wait_for_selector('text=Отозвать участие')
+    other.close()
+    with page.expect_response(lambda r:r.request.method=='POST' and r.url==url+'account') as stale:
+        page.click('article form button:first-of-type')
+    assert stale.value.status==409
+    page.wait_for_selector('#error:visible')
+    assert 'Список обновлён' in page.inner_text('#error')
+    assert page.input_value('article textarea')=='<b>Уточнение</b>'
+    assert not page.locator('div.note').count()
     page.click('article form button:first-of-type')
     page.wait_for_selector('div.note')
     deletion(a,409)
@@ -216,6 +229,7 @@ with tempfile.TemporaryDirectory() as d:
         db.rollback()
         return [r['id'] for r in rows]
     assert order()==[1,2]
+    assert [r['version'] for r in app.public_list()['ideas']]==[1,1]
     def act(action,id,**kw):
         app.account(a,False,dict(action=action,id=id,**kw))
     act('participate',2,join=True)

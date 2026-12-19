@@ -489,6 +489,79 @@ class OutboxTests(unittest.TestCase):
         self.assertNotEqual(independent.correlation_id, self.created.correlation_id)
 
 
+    def test_revision_on_commit_noop_rollback_and_multiple_saves(self):
+        with self.uow as uow:
+            uow.projects.save(self.project)
+            self.assertEqual(self.project.version, 0)
+            uow.commit()
+        self.assertEqual(self.project.version, 1)
+        with self.uow as uow:
+            project = uow.projects.get(self.key)
+            project.join(self.user, 2)
+            uow.projects.save(project)
+            project.join(self.user, 3)
+            uow.projects.save(project)
+            project.leave(self.user, 4)
+            uow.projects.save(project)
+            uow.commit()
+        self.assertEqual(project.version, 3)
+        store.init()
+        with self.uow as uow:
+            project = uow.projects.get(self.key)
+            self.assertEqual(project.version, 3)
+            project.join(self.user, 5)
+            uow.projects.save(project)
+        self.assertEqual(project.version, 3)
+        self.assertEqual(self.reader.execute('SELECT version FROM project_versions').fetchone(), (3,))
+
+    def test_compare_and_swap_rejects_stale_repository_save(self):
+        self.enqueue()
+        for delete in (False, True):
+            with self.assertRaises(Conflict), self.uow as uow:
+                p = uow.projects.get(self.key)
+                self.writer.execute('UPDATE project_versions SET version=version+1')
+                if delete:
+                    p.delete(self.user, 2)
+                else:
+                    p.join(self.user, 2)
+                uow.projects.save(p)
+                uow.commit()
+        for table, count in [('ideas', 1), ('people', 0), ('outbox', 1), ('events', 1), ('retired', 0)]:
+            self.assertEqual(self.reader.execute(f'SELECT count(*) FROM {table}').fetchone()[0], count)
+
+    def test_concurrent_clients_and_admin_with_identical_timestamps(self):
+        from backend import bootstrap
+        with patch.object(settings, 'ADMIN', ALICE), patch.object(bootstrap.time, 'time', return_value=100):
+            first = bootstrap.account(ALICE, False, dict(action='create', body='abc'))['ideas'][0]
+            self.assertEqual(first['version'], 1)
+            mark = dict(id=1, reviewed=True, updated=100, version=1)
+            self.assertTrue(bootstrap.account(ALICE, True, mark)['ideas'][0]['reviewed'])
+            join = dict(action='participate', id=1, join=True, version=1)
+            current = bootstrap.account(BOB, False, join)['ideas'][0]
+            self.assertEqual(current['version'], 2)
+            self.assertEqual(first['updated'], current['updated'])
+            self.assertFalse(bootstrap.account(ALICE, True, None)['ideas'][0]['reviewed'])
+            with self.assertRaises(Conflict):
+                bootstrap.account(ALICE, True, mark)
+            for stale in (join, dict(action='note', id=1, body='stale', version=1),
+                          dict(action='participate', id=1, join=False, version=1)):
+                with self.assertRaises(Conflict):
+                    bootstrap.account(BOB, False, stale)
+            self.assertEqual(bootstrap.account(BOB, False, dict(join, version=2))['ideas'][0]['version'], 2)
+            self.assertEqual(self.reader.execute('SELECT count(*) FROM events').fetchone(), (2,))
+            self.assertEqual(self.reader.execute('SELECT count(*) FROM outbox').fetchone(), (2,))
+            bootstrap.account(BOB, False, dict(join, join=False, version=2))
+            with self.assertRaises(Conflict):
+                bootstrap.account(ALICE, False, dict(action='delete', id=1, version=1))
+            self.assertFalse(bootstrap.account(ALICE, False, dict(action='delete', id=1, version=3))['ideas'])
+            self.assertFalse(self.reader.execute('SELECT * FROM project_versions').fetchall())
+
+    def test_reject_invalid_version(self):
+        for value in (None, True, False, 0, -1, 1.0, '1', 2**63):
+            with self.assertRaises(Invalid):
+                parse_command(dict(action='note', id=1, body='test', version=value))
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self.uow = create_autospec(UnitOfWork, instance=True)

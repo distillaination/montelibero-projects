@@ -61,6 +61,9 @@ def init():
         INSERT INTO migrations VALUES('events') ON CONFLICT DO NOTHING;
         COMMIT;
         CREATE TABLE IF NOT EXISTS reviewed(idea INTEGER PRIMARY KEY, version REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS project_versions(
+            idea INTEGER PRIMARY KEY, version INTEGER NOT NULL CHECK(version > 0));
+        INSERT OR IGNORE INTO project_versions(idea,version) SELECT id,1 FROM ideas;
         CREATE TABLE IF NOT EXISTS activity(idea INTEGER PRIMARY KEY, updated REAL NOT NULL);
         INSERT OR IGNORE INTO activity(idea,updated)
             SELECT i.id, max(i.created, coalesce(max(n.created),0))
@@ -85,10 +88,11 @@ def listing(db,user):
     for i,a,b,t in db.execute('SELECT idea,author,body,created FROM notes ORDER BY rowid'):
         notes.setdefault(i,[]).append(dict(author=name(a),body=b,created=t))
     return dict(telegramKnown=telegram_known(user),notifyAllowed=consent.active(db,user),admin=user==settings.ADMIN,me=name(user) if user else None,ideas=[
-        dict(id=i,author=name(a),body=b,benefit=h,created=t,updated=updated,
+        dict(id=i,author=name(a),body=b,benefit=h,created=t,updated=updated,version=version,
              notes=notes.get(i,[]),canDelete=can_delete(a, user, i in notes, people.get(i, [])),
              people=list(map(name,people.get(i,[]))),joined=user in people.get(i,[]))
-        for i,a,b,h,t,updated in db.execute('''SELECT i.*,a.updated FROM ideas i
+        for i,a,b,h,t,updated,version in db.execute('''SELECT i.*,a.updated,v.version FROM ideas i
+            JOIN project_versions v ON v.idea=i.id
             JOIN activity a ON a.idea=i.id ORDER BY a.updated DESC,i.id DESC''')])
 
 def snapshot(filename,lifetime):
@@ -157,21 +161,24 @@ class SQLiteProjectRepository:
             project = self._loaded[key]
             return None if project.deleted else project
         args = (key.value,)
-        row = self.db.execute('SELECT author,body,benefit,created FROM ideas WHERE id=?', args).fetchone()
+        row = self.db.execute("""SELECT i.author,i.body,i.benefit,i.created,v.version
+            FROM ideas i JOIN project_versions v ON v.idea=i.id WHERE i.id=?""", args).fetchone()
         if row is None:
             return None
         members = self.db.execute('SELECT person FROM people WHERE idea=? ORDER BY rowid', args)
         notes = self.db.execute('SELECT author,body,created FROM notes WHERE idea=? ORDER BY rowid', args)
         project = Project(key, User(StellarAddress(row[0])), ProjectDescription(row[1], row[2]), row[3],
                           (Participation(User(StellarAddress(a))) for a, in members),
-                          ((Proposal(User(StellarAddress(a)), body), at) for a, body, at in notes))
+                          ((Proposal(User(StellarAddress(a)), body), at) for a, body, at in notes),
+                          version=row[4])
         self._remember(project)
         return project
 
-    def _remember(self, project: Project):
+    def _remember(self, project: Project, revision: int | None = None):
         self._loaded[project.id] = project
         self._snapshots[project.id] = (project.participants, len(project.proposals),
-                                       len(project.pending_events))
+                                       len(project.pending_events),
+                                       project.version if revision is None else revision)
 
     def next_id(self) -> ProjectId:
         # BEGIN IMMEDIATE serializes allocation. Never reuse IDs seen by stale tabs.
@@ -190,7 +197,7 @@ class SQLiteProjectRepository:
         key = project.id.value
         if project.id in self._loaded and self._loaded[project.id] is not project:
             raise Conflict
-        members, note_count, offset = self._snapshots.get(project.id, ((), 0, 0))
+        members, note_count, offset, expected = self._snapshots.get(project.id, ((), 0, 0, 0))
         changes = project.pending_events[offset:]
         if not changes:
             return
@@ -204,9 +211,18 @@ class SQLiteProjectRepository:
                  project.description.benefit, int(project.created_at)))
             if not result.rowcount:
                 return
+            self.db.execute('INSERT INTO project_versions VALUES(?,1)', (key,))
+        else:
+            result = self.db.execute("""
+                UPDATE project_versions SET version=version+1 WHERE idea=? AND version=?""",
+                (key, expected))
+            if result.rowcount != 1:
+                raise Conflict
+            # A change invalidates review even when the clock has not advanced.
+            self.db.execute('DELETE FROM reviewed WHERE idea=?', (key,))
         if project.deleted:
             self.db.execute('INSERT INTO retired VALUES(?)', (key,))
-            for table in ('people', 'reviewed', 'activity'):
+            for table in ('people', 'project_versions', 'activity'):
                 self.db.execute(f'DELETE FROM {table} WHERE idea=?', (key,))
             self.db.execute('DELETE FROM ideas WHERE id=?', (key,))
         else:
@@ -228,7 +244,7 @@ class SQLiteProjectRepository:
             self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)',
                             (key, changes[-1].at))
         self.stage(project, changes)
-        self._remember(project)
+        self._remember(project, expected + 1)
 
 
 class SQLiteUnitOfWork:

@@ -28,7 +28,7 @@ function draw(){
     }
     const foot=el('footer','');
     const btn=el('button',i.reviewed?'Вернуть к проверке':'Отметить проверенной',i.reviewed?'light':'');
-    btn.onclick=()=>load({id:i.id,updated:i.updated,reviewed:!i.reviewed});
+    btn.onclick=()=>load({id:i.id,version:i.version,updated:i.updated,reviewed:!i.reviewed});
     foot.append(el('span',i.people.length?'Участвуют · '+i.people.join(', '):'Без участников'),btn);
     card.append(foot);
     $('items').append(card);

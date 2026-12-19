@@ -43,20 +43,23 @@ def parse_command(payload: dict | None, private: bool = False) -> application.Co
     """Translate the existing wire format. Identity and time never come from JSON."""
     if payload is None:
         return None
+    version = payload.get('version')
+    if 'version' in payload and version is None:
+        raise Invalid
     if private:
         return application.ReviewProject(ProjectId(payload.get('id')), payload.get('updated'),
-                                         payload.get('reviewed'))
+                                         payload.get('reviewed'), expected_version=version)
     match payload:
         case {'action': 'create'}:
             return application.CreateProject(ProjectDescription(payload.get('body'), payload.get('benefit', '')))
         case {'action': 'participate', 'join': True, 'id': key}:
-            return application.JoinProject(ProjectId(key))
+            return application.JoinProject(ProjectId(key), expected_version=version)
         case {'action': 'participate', 'join': False, 'id': key}:
-            return application.LeaveProject(ProjectId(key))
+            return application.LeaveProject(ProjectId(key), expected_version=version)
         case {'action': 'note', 'id': key, 'body': body}:
-            return application.AddProposal(ProjectId(key), body)
+            return application.AddProposal(ProjectId(key), body, expected_version=version)
         case {'action': 'delete', 'id': key}:
-            return application.DeleteProject(ProjectId(key))
+            return application.DeleteProject(ProjectId(key), expected_version=version)
         case {'action': 'notify', 'op': 'link'}:
             return application.IssueNotificationLink()
         case {'action': 'notify', 'op': 'revoke'}:

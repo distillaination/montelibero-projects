@@ -28,7 +28,7 @@ function additions(card,item){
   if(item.canDelete){
     const del=node('button','Удалить','link remove');
     del.onclick=()=>{
-      if(confirm('Удалить дело «'+item.body.slice(0,100)+'»?')) load({action:'delete',id:item.id});
+      if(confirm('Удалить дело «'+item.body.slice(0,100)+'»?')) load({action:'delete',id:item.id,version:item.version});
     };
     actions.append(del);
   }
@@ -59,7 +59,7 @@ function additions(card,item){
     e.preventDefault();
     const body=input.value.trim();
     if(!body){input.setCustomValidity('Введите текст.');input.reportValidity();return}
-    load({action:'note',id:item.id,body});
+    load({action:'note',id:item.id,version:item.version,body});
   };
   card.append(actions,editor);
 }
@@ -92,7 +92,7 @@ function render(data){
     additions(card,item);
     const foot=node('footer','');
     const btn=node('button',item.joined?'Отозвать участие':'Готов участвовать',item.joined?'light':'');
-    btn.onclick=()=>me?load({action:'participate',id:item.id,join:!item.joined}):login.click();
+    btn.onclick=()=>me?load({action:'participate',id:item.id,version:item.version,join:!item.joined}):login.click();
     foot.append(node('span',item.people.length?'Готовы участвовать · '+item.people.join(', '):'Пока никто не записался'),btn);
     card.append(foot);
     list.append(card);
@@ -106,6 +106,13 @@ async function load(payload){
   try{
     let res=await fetch('account',payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{redirect:'manual'});
     if(!payload && !res.ok) res=await fetch('list');
+    if(payload && res.status===409){
+      const fresh=await fetch('account',{cache:'no-store',redirect:'manual'});
+      if(fresh.ok){
+        render(await fresh.json());
+        throw Error('refreshed');
+      }
+    }
     if(!res.ok) throw Error(res.status);
     const data=await res.json();
     if(['note','delete'].includes(payload?.action)) drafts.delete(payload.id);
@@ -113,7 +120,8 @@ async function load(payload){
     if(payload?.action==='create'){form.reset();toggle(false)}
   }catch(e){
     if(!payload) $('list').textContent='';
-    $('error').textContent=e.message==='409'?'Карточка изменилась. Обновите страницу.':e.message==='429'?'Слишком много предложений. Подождите минуту.':
+    $('error').textContent=e.message==='refreshed'?'Карточка изменилась. Список обновлён. Проверьте изменения и повторите действие.':
+      e.message==='409'?'Карточка изменилась. Обновите страницу.':e.message==='429'?'Слишком много предложений. Подождите минуту.':
       payload?'Не удалось сохранить. Проверьте вход через Stellar и повторите попытку.':'Не удалось загрузить список. Обновите страницу.';
     $('error').hidden=false;
     $('error').scrollIntoView({block:'nearest'});

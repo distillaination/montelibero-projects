@@ -40,8 +40,9 @@ def require_deletable(owner: str, actor: str, has_notes: bool, has_others: bool)
 
 class Project:
     def __init__(self, key: ProjectId, author: User, description: ProjectDescription,
-                 created_at: float, participants=(), proposals=()):
+                 created_at: float, participants=(), proposals=(), *, version: int = 0):
         self.id = key
+        self._version = version
         self.author = author
         self.description = description
         self.created_at = created_at
@@ -61,7 +62,13 @@ class Project:
     def pending_events(self) -> tuple[ProjectEvent, ...]:
         return tuple(self._events)
 
+    @property
+    def version(self) -> int:
+        """Revision confirmed by the last successful commit."""
+        return self._version
+
     def acknowledge(self, count: int) -> None:
+        self._version += 1
         del self._events[:count]
 
     @property
