@@ -1,5 +1,8 @@
 """Litestar HTTP routes. Only the trusted proxy may set X-Auth-Account."""
+import hashlib
 import json
+import re
+import secrets
 
 from litestar import Litestar, Request, Response, get, post
 from litestar.exceptions import HTTPException
@@ -50,8 +53,16 @@ async def asset(request: Request) -> Response:
 
 
 @get('/list', sync_to_thread=True)
-def listing() -> Response:
-    return Response(app.public_list(), headers=HEADERS)
+def listing(request: Request) -> Response:
+    response = Response(app.public_list(), headers=HEADERS)
+    if request.headers.get('x-projects-guest') == '1' and 'x-auth-account' not in request.headers:
+        key = request.cookies.get('projects_guest', '')
+        if not re.fullmatch('[a-f0-9]{32}', key):
+            key = secrets.token_hex(16)
+        app.guest_visit(hashlib.sha256(key.encode()).digest())
+        response.set_cookie('projects_guest', key, max_age=86400, path='/projects/list',
+                            httponly=True, secure=settings.ORIGIN.startswith('https:'), samesite='lax')
+    return response
 
 
 ERRORS = {Invalid: 400, Forbidden: 403, Conflict: 409, RateLimited: 429}

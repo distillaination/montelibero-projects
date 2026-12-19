@@ -122,7 +122,10 @@ async function load(payload){
   document.querySelectorAll('button').forEach(b=>b.disabled=true);
   try{
     let res=await fetch('/projects/account',payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{redirect:'manual'});
-    if(!payload && !res.ok) res=await fetch('list');
+    if(!payload && !res.ok){
+      const guest=res.status===401||res.type==='opaqueredirect';
+      res=await fetch('list',guest?{headers:{'X-Projects-Guest':'1'}}:{});
+    }
     if(payload && res.status===409){
       const fresh=await fetch('/projects/account',{cache:'no-store',redirect:'manual'});
       if(fresh.ok){

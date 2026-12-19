@@ -43,10 +43,12 @@ async function load(body){
     if(!res.ok)throw Error(res.status);
     data=await res.json();
     draw();
+    $('guests24h').textContent=data.guests24h??'—';
     drawUsers();
     setModes(data.bannerModes);
   }catch(e){
     data=null;
+    $('guests24h').textContent='—';
     for(const id of ['items','count','users'])$(id).replaceChildren();
     $('error').textContent=e.message==='409'?'Карточка изменилась. Обновите список.':'Панель недоступна. Проверьте вход и обновите страницу.';
     $('error').hidden=false;

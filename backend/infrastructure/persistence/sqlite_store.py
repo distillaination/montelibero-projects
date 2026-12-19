@@ -41,6 +41,8 @@ def init():
         CREATE TABLE IF NOT EXISTS notes(idea INTEGER REFERENCES ideas(id),
             author TEXT, body TEXT, created INTEGER, UNIQUE(idea,author,body));
         CREATE TABLE IF NOT EXISTS retired(id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS guest_visits(digest BLOB PRIMARY KEY, last REAL NOT NULL) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS guest_last ON guest_visits(last);
         CREATE TABLE IF NOT EXISTS visits(account TEXT PRIMARY KEY, first REAL, last REAL);
         CREATE TABLE IF NOT EXISTS outbox(
             seq INTEGER PRIMARY KEY, subscriber TEXT NOT NULL, delivery_id TEXT UNIQUE NOT NULL,
@@ -144,6 +146,17 @@ def name_map():
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         return None
     return names
+
+
+def record_guest(digest, now):
+    with closing(sqlite3.connect(settings.DB, timeout=0.25)) as db, db:
+        db.execute('DELETE FROM guest_visits WHERE last<=?', (now-86400,))
+        db.execute("""INSERT INTO guest_visits VALUES(?,?) ON CONFLICT(digest)
+                      DO UPDATE SET last=max(last,excluded.last)""", (digest, now))
+
+
+def guests_last_day(db, now):
+    return db.execute('SELECT count(*) FROM guest_visits WHERE last>?', (now-86400,)).fetchone()[0]
 
 
 def display_names():

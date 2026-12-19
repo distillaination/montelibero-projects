@@ -51,6 +51,13 @@ def monitor(actor: str, correlation_id: str | None = None) -> dict:
         raise Invalid from exc
 
 
+def guest_visit(digest: bytes) -> None:
+    try:
+        sqlite_store.record_guest(digest, time.time())
+    except sqlite3.Error:
+        logging.getLogger('uvicorn.error').warning('Could not update guest count')
+
+
 def public_list() -> dict:
     queries = application.QueryHandlers(sqlite_store.SQLiteQueries(), '', settings.ADMIN)
     return queries.execute(application.ListProjects())
@@ -121,6 +128,7 @@ def account(actor: str, private: bool, command: dict | None) -> dict:
         )
         if private:
             result['bannerModes'] = banners.modes(db, banners.uid(db, actor))
+            result['guests24h'] = sqlite_store.guests_last_day(db, time.time())
         elif 'profile' in result:
             result['banners'] = sqlite_store.SQLiteQueries().banners(actor)
         return result

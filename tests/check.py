@@ -41,6 +41,13 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.wait_for_selector('#new:enabled')
     assert not page.locator('#profile').count()
     assert not page.locator('#accountButton').is_visible()
+    page.reload()
+    page.wait_for_selector('#new:enabled')
+    visitor=browser.new_page()
+    visitor.goto(url)
+    visitor.wait_for_selector('#new:enabled')
+    visitor.close()
+    assert 'guests24h' not in page.request.get(url+'list').json()
     for path in ('profile','profile/'):
         assert page.request.get(url+path).status==401
     page.set_extra_http_headers({'X-Auth-Account':a})
@@ -211,6 +218,8 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
             data={'action':'telegram','share':True}).status==400
     page.reload()
     page.click('#usersTab')
+    assert page.inner_text('#guests24h')=='2'
+    assert 'guests24h' not in page.request.get(url+'account',headers={'X-Auth-Account':a}).json()
     page.wait_for_selector('#users tr')
     assert page.locator('#users tr:first-child td').count()==8
     assert page.locator('#users tr:first-child td:nth-child(4)').inner_text()=='0'

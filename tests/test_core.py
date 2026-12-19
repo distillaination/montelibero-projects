@@ -1044,6 +1044,18 @@ class BannerTests(unittest.TestCase):
             result = bootstrap.account(actor, private, payload or None)
             return result.get('banners', result)
 
+    def test_guest_rolling_day(self):
+        from contextlib import closing
+        store.record_guest(b'one', 5)
+        store.record_guest(b'two', 6)
+        store.record_guest(b'one', 10)
+        with closing(sqlite3.connect(settings.DB)) as db:
+            self.assertEqual(store.guests_last_day(db, 86405), 2)
+            self.assertEqual(store.guests_last_day(db, 86406), 1)
+            self.assertEqual(store.guests_last_day(db, 86410), 0)
+            store.record_guest(b'three', 86411)
+            self.assertEqual(db.execute('SELECT count(*) FROM guest_visits').fetchone()[0], 1)
+
     def test_digest_scope_and_visit(self):
         self.request(1, action='create', body='own')
         self.request(2, BOB, action='create', body='joined')
