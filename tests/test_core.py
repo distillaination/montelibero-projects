@@ -1024,3 +1024,72 @@ class LocalUserTests(unittest.TestCase):
             self.app.account(BOB, False, dict(action='create', body='no'))
         self.assertEqual(self.consent.respond(self.db, dict(msg, token=key))['status'], 'expired')
         self.assertFalse(self.consent.active(self.db, BOB))
+
+
+class BannerTests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        graph = Path(folder.name) / 'graph'
+        graph.write_text(json.dumps({'nodes': [dict(id=BOB, n='Bob')]}))
+        config = patch.multiple(settings, DB=folder.name+'/test.db', ADMIN=ALICE, GRAPH=graph)
+        config.start()
+        self.addCleanup(config.stop)
+        store.init()
+
+    def request(self, now, actor=ALICE, private=False, **payload):
+        from backend import bootstrap
+        with patch.object(bootstrap.time, 'time', return_value=now):
+            result = bootstrap.account(actor, private, payload or None)
+            return result.get('banners', result)
+
+    def test_digest_scope_and_visit(self):
+        self.request(1, action='create', body='own')
+        self.request(2, BOB, action='create', body='joined')
+        self.request(3, BOB, action='create', body='other')
+        self.request(4, action='participate', id=2, join=True)
+        for i in [1, 2, 3]:
+            self.request(10+i, BOB, action='note', id=i, body='note')
+        self.request(15, BOB, action='participate', id=1, join=True)
+        self.request(17, BOB, action='create', body='new')
+        state = self.request(1804)
+        self.assertEqual([x['kind'] for x in state['items']], ['news','name','telegram'])
+        self.assertEqual([(x['action'], x['id']) for x in state['items'][0]['changes']],
+                         [('create',4), ('join',1), ('note',2), ('note',1)])
+        self.assertEqual(state, self.request(1805))
+        self.request(1806, action='dismissBanner', visit=state['visit'], kind='news', permanent=True)
+        self.request(1810, BOB, action='create', body='more')
+        self.assertEqual([x['kind'] for x in self.request(3606)['items']], ['name','telegram'])
+
+    def test_dismissal_expiry_and_stale_visit(self):
+        first = self.request(1)
+        self.assertEqual([x['kind'] for x in first['items']], ['name','telegram'])
+        close = dict(action='dismissBanner', visit=first['visit'], kind='telegram', permanent=False)
+        self.request(2, **close)
+        self.assertFalse(self.request(1801, action='bannerActivity')['items'][-1]['kind']=='telegram')
+        with self.assertRaises(Invalid):
+            self.request(1802, **dict(close, permanent=True))
+        self.assertNotEqual(first['visit'], self.request(3601)['visit'])
+        with self.assertRaises(Conflict):
+            self.request(3602, **close)
+        self.assertEqual([i['kind'] for i in self.request(3603, BOB)['items']], ['telegram'])
+
+    def test_admin_preview_is_personal_and_preserves_choice(self):
+        visit = self.request(1)['visit']
+        close = dict(action='dismissBanner', kind='name', permanent=True, visit=visit)
+        self.request(2, **close)
+        values = dict(news='show', name='show', telegram='hide')
+        preview = dict(action='previewBanners', modes=values)
+        with self.assertRaises(Forbidden):
+            self.request(3, BOB, True, **preview)
+        self.request(4, private=True, **preview)
+        items = self.request(5)['items']
+        self.assertEqual([x['kind'] for x in items], ['news','name'])
+        self.assertTrue(all(x['test'] for x in items))
+        self.assertIsNone(items[0]['changes'][0]['id'])
+        with self.assertRaises(Conflict):
+            self.request(6, **close)
+        self.assertEqual(self.request(7, BOB)['items'], [dict(kind='telegram', test=False)])
+        self.request(8, private=True, action='previewBanners', modes=dict.fromkeys(values, 'auto'))
+        self.assertEqual(self.request(1808)['items'], [dict(kind='telegram', test=False)])

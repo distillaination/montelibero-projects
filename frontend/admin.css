@@ -36,3 +36,7 @@ main:has(#eventsView:not([hidden])){width:min(94%,1050px)}
 .traceRow{margin:8px 0;font-size:15px}
 .traceRow small{font-weight:400;margin:4px 0 0}
 .traceRow button{text-align:left;overflow-wrap:anywhere;white-space:normal;max-width:100%}
+#bannersView h2{margin-top:24px}
+#bannerForm label{display:block;margin-bottom:16px}
+#bannerForm button{margin:4px 0}
+#modeMessage{margin:8px 0 0;color:var(--green)}

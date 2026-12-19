@@ -238,6 +238,33 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.wait_for_selector('#traceRows details')
     assert page.request.get(url+'account?monitor=1',headers={'X-Auth-Account':a}).status==403
     print('PASS: admin-only queue metrics, trace lookup, mobile and invalid UUID')
+    page.click('#bannersTab')
+    for kind in ('news','name','telegram'):
+        page.select_option('#mode-'+kind,'show')
+    page.click('#bannerForm button:first-of-type')
+    page.wait_for_selector('text=Настройки сохранены.')
+    page.goto(url)
+    page.wait_for_selector('.banner.news .testTag')
+    assert page.locator('.banner .testTag').count()==3
+    assert page.locator('.banner .never').count()==2
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+    page.click('.banner.name .never')
+    assert page.locator('.banner.name').count()==0
+    page.reload()
+    page.wait_for_selector('.banner.name .testTag')
+    page.goto(url+'admin/')
+    page.click('#bannersTab')
+    page.click('#resetModes')
+    page.wait_for_selector('text=Восстановлен автоматический показ.')
+    page.goto(url)
+    page.wait_for_selector('.banner.telegram')
+    assert page.locator('.testTag').count()==0
+    page.click('.banner.telegram .dismiss')
+    page.wait_for_selector('.banner.telegram',state='detached')
+    page.reload()
+    page.wait_for_selector('.banner.name')
+    assert page.locator('.banner.telegram').count()==0
+    print('PASS: personal banner preview, reset, dismissal and mobile layout')
     browser.close()
     server.should_exit=True
     thread.join(5)

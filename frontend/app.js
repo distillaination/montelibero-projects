@@ -91,6 +91,7 @@ function renderAccount(data){
 }
 function render(data){
   renderAccount(data);
+  drawBanners(data.banners, data.ideas);
   $('count').textContent=data.ideas.length;
   const list=$('list');
   list.replaceChildren();
@@ -101,6 +102,7 @@ function render(data){
   }
   for(const item of data.ideas){
     const card=node('article','');
+    card.id='project-'+item.id;
     const date=new Date((item.updated ?? item.created)*1000).toLocaleString('ru',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'});
     card.append(node('div',item.author+' · последнее обновление — '+date,'meta'),node('p',item.body,'body'));
     if(item.benefit) card.append(node('p',item.benefit,'benefit'));
@@ -207,4 +209,90 @@ if($('profile')){
     load({action:'create',body,benefit:$('benefit').value.trim()});
   };
   load();
+}
+
+let bannerCards=[],lastActivity=Date.now(),bannerBusy=false;
+const titles={news:'Пока вас не было',name:'Как к вам обращаться?',telegram:'Уведомления в Telegram'};
+const categories={create:'Новые дела',note:'Уточнения в ваших делах и делах с вашим участием',join:'Новые участники ваших дел'};
+function drawBanners(state,cards){
+  if(cards){bannerCards=cards;lastActivity=Date.now()}
+  const root=$('banners');
+  root.dataset.visit=state?.visit||'';
+  root.replaceChildren();
+  root.hidden=!state?.items?.length;
+  if(root.hidden)return;
+  for(const item of state.items){
+    const box=node('section','','banner '+item.kind);
+    box.dataset.kind=item.kind;
+    const close=node('button','×','dismiss');
+    close.setAttribute('aria-label','Закрыть: '+titles[item.kind]);
+    const dismiss=permanent=>{
+      if(item.test){box.remove();root.hidden=!root.children.length;return}
+      sendBanner({action:'dismissBanner',visit:state.visit,kind:item.kind,permanent});
+    };
+    close.onclick=()=>dismiss(false);
+    box.append(close,node('h2',titles[item.kind]));
+    if(item.test)box.append(node('span',item.changes?.some(c=>!c.id)?'Тест · пример данных':'Тест','testTag'));
+    if(item.kind==='news'){
+      for(const [key,label] of Object.entries(categories)){
+        const rows=item.changes.filter(c=>c.action===key);
+        if(!rows.length)continue;
+        const total=rows.reduce((n,r)=>n+r.count,0);
+        const details=node('details','');
+        const text=label+' · '+total;
+        if(!rows[0].id){box.append(node('p',text));continue}
+        details.append(node('summary',text));
+        for(const row of rows){
+          const card=bannerCards.find(i=>i.id===row.id);
+          const link=node('a',(card?.body.slice(0,90)||'Дело №'+row.id)+(row.count>1?' · '+row.count:''));
+          link.href='#project-'+row.id;
+          details.append(link);
+        }
+        box.append(details);
+      }
+    }else{
+      const name=item.kind==='name';
+      box.append(node('p',name?'Укажите имя в BSN, чтобы участники видели его вместо адреса Stellar.':
+        'Подпишитесь на новые дела и изменения. Рассылка пока не запущена.'));
+      const link=node('a',name?'Указать имя в BSN':'Перейти к подписке','bannerAction');
+      link.href=name?'https://bsn.expert/editor/profile':'/projects/profile/';
+      if(name){link.target='_blank';link.rel='noopener noreferrer'}
+      box.append(link);
+    }
+    if(item.kind!=='telegram'){
+      const never=node('button','Больше не показывать','link never');
+      never.onclick=()=>dismiss(true);
+      box.append(never);
+    }
+    root.append(box);
+  }
+}
+async function sendBanner(payload){
+  if(!me||!$('banners'))return;
+  if(bannerBusy){await bannerBusy;return sendBanner(payload)}
+  let finish;
+  bannerBusy=new Promise(resolve=>{finish=resolve});
+  try{
+    const r=await fetch('/projects/account',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    if(!r.ok)throw Error();
+    const state=await r.json();
+    if(payload.action==='dismissBanner'||state.visit!==$('banners').dataset.visit)drawBanners(state);
+    $('banners').dataset.visit=state.visit;
+    lastActivity=Date.now();
+  }catch{
+    if(payload.action==='dismissBanner'){
+      $('error').textContent='Не удалось закрыть баннер. Обновите страницу.';
+      $('error').hidden=false;
+    }
+  }finally{bannerBusy=false;finish()}
+}
+if($('banners')){
+  const active=()=>{
+    if(!me||document.hidden||busy||bannerBusy)return;
+    const gap=Date.now()-lastActivity;
+    if(gap>=1800000){lastActivity=Date.now();load()}
+    else if(gap>=60000)sendBanner({action:'bannerActivity'});
+  };
+  for(const event of ['pointerdown','keydown','scroll','focus'])window.addEventListener(event,active,{passive:true});
+  document.addEventListener('visibilitychange',active);
 }

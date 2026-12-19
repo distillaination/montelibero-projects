@@ -44,6 +44,7 @@ async function load(body){
     data=await res.json();
     draw();
     drawUsers();
+    setModes(data.bannerModes);
   }catch(e){
     data=null;
     for(const id of ['items','count','users'])$(id).replaceChildren();
@@ -116,13 +117,13 @@ function drawUsers(){
   $('noUsers').hidden=!!$('users').childElementCount;
 }
 function tab(selected){
-  for(const name of ['cards','users','events']){
+  for(const name of ['cards','users','events','banners']){
     $(name+'View').hidden=name!==selected;
     $(name+'Tab').setAttribute('aria-pressed',String(name===selected));
   }
   if(selected==='events')refreshEvents();
 }
-for(const name of ['cards','users','events'])$(name+'Tab').onclick=()=>tab(name);
+for(const name of ['cards','users','events','banners'])$(name+'Tab').onclick=()=>tab(name);
 $('person').oninput=drawUsers;
 $('refreshUsers').onclick=()=>load();
 
@@ -200,3 +201,29 @@ $('traceForm').onsubmit=e=>{e.preventDefault();findChain()};
 $('resetChain').onclick=()=>{$('chain').value='';findChain()};
 $('refreshEvents').onclick=refreshEvents;
 setInterval(()=>{if(!document.hidden&&!$('eventsView').hidden)refreshEvents()},15000);
+
+const bannerKinds=['news','name','telegram'];
+for(const kind of bannerKinds){
+  for(const [key,title] of [['auto','Автоматически'],['show','Показывать'],['hide','Скрывать']]){
+    $('mode-'+kind).add(new Option(title,key));
+  }
+}
+function setModes(values){
+  for(const kind of bannerKinds)$('mode-'+kind).value=values[kind];
+}
+async function saveModes(reset){
+  const modes=Object.fromEntries(bannerKinds.map(k=>[k,reset?'auto':$('mode-'+k).value]));
+  const controls=$('bannerForm').querySelectorAll('button,select');
+  controls.forEach(n=>n.disabled=true);
+  try{
+    const r=await fetch('/projects/admin/data',{method:'POST',redirect:'manual',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'previewBanners',modes})});
+    if(!r.ok)throw Error();
+    const result=await r.json();
+    setModes(result.bannerModes);
+    $('modeMessage').textContent=reset?'Восстановлен автоматический показ.':'Настройки сохранены.';
+  }catch{$('modeMessage').textContent='Не удалось сохранить. Обновите страницу.'}
+  finally{controls.forEach(n=>n.disabled=false)}
+}
+$('bannerForm').onsubmit=e=>{e.preventDefault();saveModes(false)};
+$('resetModes').onclick=()=>saveModes(true);

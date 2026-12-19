@@ -12,7 +12,7 @@ from .domain.exceptions import Invalid, Forbidden
 from .domain.value_objects import ProjectDescription, ProjectId
 from .application import use_cases as application
 from .infrastructure.integrations import consent
-from .infrastructure.persistence import sqlite_store
+from .infrastructure.persistence import sqlite_store, banners
 
 
 def log_event(delivery_id: str, event: ProjectEvent):
@@ -87,13 +87,40 @@ def parse_command(payload: dict | None, private: bool = False) -> application.Co
             raise Invalid
 
 
+def banner_request(actor, private, command):
+    if private:
+        application.moderation.require_admin(actor, settings.ADMIN)
+    with closing(sqlite3.connect(settings.DB)) as db:
+        with sqlite_store.SQLiteUnitOfWork(db, bus) as transaction:
+            now = time.time()
+            current = transaction.identify(actor, now)
+            transaction.visit(actor, now)
+            if private:
+                banners.preview(db, actor, settings.ADMIN, command.get('modes'))
+                result = dict(bannerModes=banners.modes(db, str(current.user_id)))
+            elif command.get('action') == 'dismissBanner':
+                banners.dismiss(db, actor, settings.ADMIN, command)
+            elif command.get('action') != 'bannerActivity':
+                raise Invalid
+            transaction.commit()
+    return result if private else sqlite_store.SQLiteQueries().banners(actor)
+
+
 def account(actor: str, private: bool, command: dict | None) -> dict:
     if not actor or (private and actor != settings.ADMIN):
         raise Forbidden
+    if command and ((private and command.get('action') == 'previewBanners') or
+                    (not private and command.get('action') in ('dismissBanner', 'bannerActivity'))):
+        return banner_request(actor, private, command)
     request = parse_command(command, private)
     with closing(sqlite3.connect(settings.DB)) as db, db:
-        return application.account(
+        result = application.account(
             sqlite_store.SQLiteUnitOfWork(db, bus), sqlite_store.SQLiteReviews(db),
             sqlite_store.SQLiteQueries(), sqlite_store.SQLiteNotifications(db),
             actor=actor, private=private, admin=settings.ADMIN, command=request, now=time.time(),
         )
+        if private:
+            result['bannerModes'] = banners.modes(db, banners.uid(db, actor))
+        elif 'profile' in result:
+            result['banners'] = sqlite_store.SQLiteQueries().banners(actor)
+        return result

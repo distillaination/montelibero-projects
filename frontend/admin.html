@@ -9,8 +9,21 @@
 <main><h1>Панель администратора</h1>
 <nav aria-label="Разделы панели"><button id="cardsTab" aria-pressed="true">Карточки</button>
 <button id="usersTab" aria-pressed="false">Пользователи</button>
-<button id="eventsTab" aria-pressed="false">События</button></nav>
+<button id="eventsTab" aria-pressed="false">События</button>
+<button id="bannersTab" aria-pressed="false">Баннеры</button></nav>
 <p id="error" role="alert" hidden></p>
+<section id="bannersView" hidden>
+<h2>Тестовый показ</h2>
+<p class="hint">Эти настройки действуют только для вас. Принудительный показ не меняет отметки о прочтении и скрытии.</p>
+<form id="bannerForm">
+<label>Пока вас не было<select id="mode-news"></select></label>
+<label>Имя в BSN<select id="mode-name"></select></label>
+<label>Уведомления в Telegram<select id="mode-telegram"></select></label>
+<button>Сохранить</button> <button type="button" class="light" id="resetModes">Сбросить</button>
+<p id="modeMessage" role="status"></p>
+</form>
+<p><a href="/projects/">Посмотреть на главной</a></p>
+</section>
 <section id="cardsView">
 <p class="hint">Отметки видны только вам. После обновления карточка снова попадёт в список «К проверке».</p>
 <div class="tools">

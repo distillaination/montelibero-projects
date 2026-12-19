@@ -10,7 +10,7 @@ from contextlib import closing
 
 from ... import settings, observability
 from ...application.users import identify
-from . import users
+from . import users, banners
 from ...application.ports import EventBus, EventHandler
 from ...application.integration import PREFIX, IntegrationHandler
 from ...contracts import IntegrationEvent
@@ -93,6 +93,7 @@ def init():
             ON r.idea=c.id AND r.version=c.updated;
         """)
         users.init(db)
+        banners.init(db)
         observability.init(db)
         rebuild_projections(db)
 
@@ -137,11 +138,16 @@ def rebuild_projections(db):
             raise RuntimeError('incomplete project projection')
 
 
-def display_names():
+def name_map():
     try:
         names={n['id']:n['n'].strip() for n in json.loads(settings.GRAPH.read_bytes())['nodes'] if n.get('n')}
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
-        names={}
+        return None
+    return names
+
+
+def display_names():
+    names = name_map() or {}
     def name(a):
         return names.get(a) or a[:5]+'…'+a[-4:]
     return name
@@ -324,6 +330,7 @@ class SQLiteUnitOfWork:
         return identify(users.SQLiteDirectory(self.db), actor, now)
 
     def visit(self, actor: str, at: float) -> None:
+        banners.arrive(self.db, actor, at)
         self.db.execute("""INSERT INTO visits VALUES(?,?,?) ON CONFLICT(account)
                            DO UPDATE SET last=excluded.last""", (actor, at, at))
 
@@ -401,6 +408,12 @@ class SQLiteQueries:
         user = self._read(lambda db: users.SQLiteDirectory(db).get(StellarAddress(actor)))
         if user:
             user.require_active()
+
+    def banners(self, actor):
+        names = name_map()
+        missing = names is not None and names.get(actor) in (None, '', actor, actor[:5]+'…'+actor[-4:])
+        return self._read(lambda db: banners.read(db, actor, settings.ADMIN, missing,
+                                                   consent.active(db, actor)))
 
     def monitor(self, correlation_id=None) -> dict:
         return self._read(observability.snapshot, correlation_id)
