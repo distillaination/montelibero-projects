@@ -1,5 +1,5 @@
 """Interfaces used by the application. Each write runs in one transaction."""
-from typing import Protocol
+from typing import Callable, Protocol, TypeVar
 from ..domain.entities import Project
 from ..domain.events import ProjectEvent
 from ..domain.value_objects import ProjectId
@@ -67,3 +67,24 @@ class EventBus:
         self._started = True
         for name, (_, handler) in self._subscriptions.items():
             launch(name, handler)
+
+
+C = TypeVar('C')
+
+
+class CommandBus:
+    """Synchronous dispatch to exactly one handler for the concrete command type."""
+
+    def __init__(self):
+        self._handlers = {}
+
+    def register(self, command_type: type[C], handler: Callable[[C], dict | None]) -> None:
+        if command_type in self._handlers:
+            raise ValueError(f'duplicate handler for {command_type.__name__}')
+        self._handlers[command_type] = handler
+
+    def dispatch(self, command: object) -> dict | None:
+        handler = self._handlers.get(type(command))
+        if handler is None:
+            raise LookupError(f'unregistered command {type(command).__name__}')
+        return handler(command)

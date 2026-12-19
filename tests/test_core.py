@@ -11,7 +11,10 @@ from backend.infrastructure.persistence import sqlite_store as store
 import unittest
 from unittest.mock import create_autospec
 
-from backend.application.use_cases import account, change, review
+from backend.bootstrap import parse_command
+from backend.application import use_cases as commands
+from backend.application.use_cases import account, Handlers
+from backend.application.ports import CommandBus
 from backend.application.ports import ProjectRepository, Reviews, Notifications, Views, UnitOfWork
 from backend.domain.entities import Project, Proposal, User
 from backend.domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
@@ -35,6 +38,13 @@ class ProjectTests(unittest.TestCase):
         self.cards.get.return_value = self.project
         self.cards.next_id.return_value = self.key
         self.cards.recent.return_value = 0
+
+    def dispatch(self, payload, now):
+        uow = create_autospec(UnitOfWork, instance=True)
+        uow.projects = self.cards
+        bus = Handlers(uow, create_autospec(Reviews, instance=True),
+                       create_autospec(Notifications, instance=True), self.alice, ALICE, now).bus()
+        return bus.dispatch(parse_command(payload))
 
     def test_membership_and_deletion(self):
         p = self.project
@@ -71,22 +81,22 @@ class ProjectTests(unittest.TestCase):
 
     def test_submission_limit_and_optional_benefit(self):
         self.cards.recent.return_value = 4
-        change(self.cards, ALICE, dict(action='create', body=' hello '), 100)
+        self.dispatch(dict(action='create', body=' hello '), 100)
         self.assertEqual(self.cards.save.call_args.args[0].pending_events[0],
             ProjectCreated(self.key, self.alice.address, 100, ProjectDescription('hello', '')))
         self.cards.recent.return_value = 5
         with self.assertRaises(RateLimited):
-            change(self.cards, ALICE, dict(action='note', id=3, body='text'), 101)
+            self.dispatch(dict(action='note', id=3, body='text'), 101)
         self.cards.recent.assert_called_with(ALICE, 'note', 41)
         self.cards.save.assert_called_once()
 
     def test_duplicate_actions_do_not_bump_activity(self):
         for command in [dict(action='participate', id=3, join=True),
                         dict(action='note', id=3, body='text')]:
-            change(self.cards, ALICE, command, 100)
+            self.dispatch(command, 100)
             self.project.acknowledge(1)
             self.cards.save.reset_mock()
-            change(self.cards, ALICE, command, 101)
+            self.dispatch(command, 101)
             self.cards.save.assert_not_called()
 
     def test_address(self):
@@ -96,11 +106,13 @@ class ProjectTests(unittest.TestCase):
 
     def test_stale_review(self):
         reviews = create_autospec(Reviews, instance=True)
+        bus = Handlers(create_autospec(UnitOfWork, instance=True), reviews,
+                       create_autospec(Notifications, instance=True), self.alice, ALICE, 100).bus()
         reviews.version.return_value = 10
         with self.assertRaises(Conflict):
-            review(reviews, dict(id=1, updated=9, reviewed=True))
+            bus.dispatch(parse_command(dict(id=1, updated=9, reviewed=True), private=True))
         reviews.mark.assert_not_called()
-        review(reviews, dict(id=1, updated=10, reviewed=True))
+        bus.dispatch(parse_command(dict(id=1, updated=10, reviewed=True), private=True))
         reviews.mark.assert_called_once_with(1, 10, True)
 
     def test_validation(self):
@@ -108,7 +120,7 @@ class ProjectTests(unittest.TestCase):
                         dict(action='note', id=1, body='x'*1001),
                         dict(action='participate', id=1, join=1)]:
             with self.assertRaises(Invalid):
-                change(self.cards, ALICE, command, 100)
+                self.dispatch(command, 100)
         self.cards.save.assert_not_called()
 
     def test_admin_access_is_checked_even_without_http(self):
@@ -158,7 +170,9 @@ class OutboxTests(unittest.TestCase):
             uow.commit()
         self.assertFalse(self.project.pending_events)
         with self.uow as uow:
-            change(uow.projects, ALICE, dict(action='create', body='тест'), 2)
+            bus = Handlers(uow, create_autospec(Reviews, instance=True),
+                           create_autospec(Notifications, instance=True), self.user, ALICE, 2).bus()
+            bus.dispatch(commands.CreateProject(ProjectDescription('тест')))
             uow.commit()
         self.assertTrue(store.deliver_one(self.reader, 'a', self.record))
         self.assertEqual(self.seen[0][1], self.created)
@@ -299,3 +313,71 @@ class OutboxTests(unittest.TestCase):
         p.leave(bob, 6)
         with self.assertRaises(Conflict), self.uow as uow:
             uow.projects.save(p)
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        self.uow = create_autospec(UnitOfWork, instance=True)
+        self.uow.__enter__.return_value = self.uow
+        self.uow.projects = create_autospec(ProjectRepository, instance=True)
+        self.uow.projects.recent.return_value = 0
+        self.uow.projects.next_id.return_value = ProjectId(1)
+        self.reviews = create_autospec(Reviews, instance=True)
+        self.notifications = create_autospec(Notifications, instance=True)
+        self.views = create_autospec(Views, instance=True)
+
+    def run_command(self, command, private=False):
+        return account(self.uow, self.reviews, self.views, self.notifications, actor=BOB,
+                       admin=ALICE, private=private, command=command, now=123)
+
+    def test_exactly_one_handler_and_errors_propagate(self):
+        bus = CommandBus()
+        called = []
+
+        def handler(command):
+            called.append(command)
+            raise Conflict
+
+        bus.register(commands.JoinProject, handler)
+        with self.assertRaises(ValueError):
+            bus.register(commands.JoinProject, handler)
+        with self.assertRaises(LookupError):
+            bus.dispatch(commands.LeaveProject(ProjectId(1)))
+        join = parse_command(dict(action='participate', id=1, join=True))
+        with self.assertRaises(Conflict):
+            bus.dispatch(join)
+        self.assertEqual(called, [commands.JoinProject(ProjectId(1))])
+
+    def test_actor_and_time_are_server_owned(self):
+        self.run_command(parse_command(dict(action='create', body='yes', actor=ALICE, now=0)))
+        project = self.uow.projects.save.call_args.args[0]
+        self.assertEqual(project.author.address.value, BOB)
+        self.assertEqual(project.created_at, 123)
+        self.uow.commit.assert_called_once()
+
+    def test_review_cannot_bypass_authorization(self):
+        command = commands.ReviewProject(ProjectId(1), 10, True)
+        for private in (False, True):
+            with self.assertRaises(Forbidden):
+                self.run_command(command, private)
+        with self.assertRaises(Forbidden):
+            Handlers(self.uow, self.reviews, self.notifications, User(StellarAddress(BOB)),
+                     ALICE, 100).bus().dispatch(command)
+        self.reviews.mark.assert_not_called()
+        self.uow.commit.assert_not_called()
+
+    def test_notification_commands_and_status(self):
+        for op in ('link', 'revoke', 'status'):
+            self.run_command(parse_command(dict(action='notify', op=op)))
+        self.notifications.issue.assert_called_once_with(BOB)
+        self.notifications.revoke.assert_called_once_with(BOB)
+        self.assertEqual(self.notifications.status.call_count, 2)
+        self.uow.__enter__.assert_not_called()
+
+    def test_unknown_payloads_and_boolean_flags(self):
+        for payload in ({}, {'action': []}, {'action': 'notify', 'op': 'other'},
+                        {'action': 'participate', 'id': 1, 'join': 0}):
+            with self.assertRaises(Invalid):
+                parse_command(payload)
+        with self.assertRaises(Invalid):
+            parse_command(dict(id=1, reviewed=1, updated=2), private=True)

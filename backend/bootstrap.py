@@ -7,6 +7,8 @@ import time
 from . import settings
 from .application.ports import EventBus
 from .domain.events import ProjectEvent
+from .domain.exceptions import Invalid, Forbidden
+from .domain.value_objects import ProjectDescription, ProjectId
 from .application import use_cases as application
 from .infrastructure.integrations import consent
 from .infrastructure.persistence import sqlite_store
@@ -35,10 +37,41 @@ def public_list() -> dict:
         return sqlite_store.SQLiteViews(db).listing('')
 
 
+def parse_command(payload: dict | None, private: bool = False) -> application.Command | application.NotificationStatus | None:
+    """Translate the existing wire format. Identity and time never come from JSON."""
+    if payload is None:
+        return None
+    if private:
+        return application.ReviewProject(ProjectId(payload.get('id')), payload.get('updated'),
+                                         payload.get('reviewed'))
+    match payload:
+        case {'action': 'create'}:
+            return application.CreateProject(ProjectDescription(payload.get('body'), payload.get('benefit', '')))
+        case {'action': 'participate', 'join': True, 'id': key}:
+            return application.JoinProject(ProjectId(key))
+        case {'action': 'participate', 'join': False, 'id': key}:
+            return application.LeaveProject(ProjectId(key))
+        case {'action': 'note', 'id': key, 'body': body}:
+            return application.AddProposal(ProjectId(key), body)
+        case {'action': 'delete', 'id': key}:
+            return application.DeleteProject(ProjectId(key))
+        case {'action': 'notify', 'op': 'link'}:
+            return application.IssueNotificationLink()
+        case {'action': 'notify', 'op': 'revoke'}:
+            return application.RevokeNotifications()
+        case {'action': 'notify', 'op': 'status'}:
+            return application.NotificationStatus()
+        case _:
+            raise Invalid
+
+
 def account(actor: str, private: bool, command: dict | None) -> dict:
+    if not actor or (private and actor != settings.ADMIN):
+        raise Forbidden
+    request = parse_command(command, private)
     with closing(sqlite3.connect(settings.DB)) as db, db:
         return application.account(
             sqlite_store.SQLiteUnitOfWork(db, bus), sqlite_store.SQLiteReviews(db),
             sqlite_store.SQLiteViews(db), sqlite_store.SQLiteNotifications(db),
-            actor=actor, private=private, admin=settings.ADMIN, command=command, now=time.time(),
+            actor=actor, private=private, admin=settings.ADMIN, command=request, now=time.time(),
         )

@@ -1,68 +1,167 @@
-"""Use cases run inside the transaction supplied by the caller."""
+"""Typed commands, request-scoped handlers and transaction boundaries."""
+from dataclasses import dataclass
+
 from ..domain.entities import Project, Proposal, User
 from ..domain.exceptions import Conflict, Forbidden, Invalid
-from ..domain.value_objects import ProjectDescription, ProjectId, StellarAddress
-from .ports import ProjectRepository, Reviews, Notifications, Views, UnitOfWork
+from ..domain.value_objects import ProjectDescription, ProjectId, StellarAddress, text
+from .ports import CommandBus, Reviews, Notifications, Views, UnitOfWork
 
 
-def change(projects: ProjectRepository, actor: str, command: dict, now: float) -> None:
-    user = User(StellarAddress(actor))
-    action = command.get('action')
-    if action == 'create':
-        description = ProjectDescription(command.get('body'), command.get('benefit', ''))
-        user.check_submission_limit(projects.recent(actor, action, now - 60))
-        project = Project.create(projects.next_id(), user, description, now)
-    else:
-        project = projects.get(ProjectId(command.get('id')))
+@dataclass(frozen=True)
+class CreateProject:
+    description: ProjectDescription
+
+
+@dataclass(frozen=True)
+class JoinProject:
+    project_id: ProjectId
+
+
+@dataclass(frozen=True)
+class LeaveProject:
+    project_id: ProjectId
+
+
+@dataclass(frozen=True)
+class AddProposal:
+    project_id: ProjectId
+    body: str
+
+    def __post_init__(self):
+        object.__setattr__(self, 'body', text(self.body, 1000))
+
+
+@dataclass(frozen=True)
+class DeleteProject:
+    project_id: ProjectId
+
+
+@dataclass(frozen=True)
+class ReviewProject:
+    project_id: ProjectId
+    updated: float
+    reviewed: bool
+
+    def __post_init__(self):
+        if type(self.reviewed) is not bool:
+            raise Invalid
+        if type(self.updated) not in (int, float):
+            raise Conflict
+
+
+@dataclass(frozen=True)
+class IssueNotificationLink:
+    pass
+
+
+@dataclass(frozen=True)
+class RevokeNotifications:
+    pass
+
+
+@dataclass(frozen=True)
+class NotificationStatus:
+    """Read-only query."""
+
+
+ProjectCommand = CreateProject | JoinProject | LeaveProject | AddProposal | DeleteProject
+NotificationCommand = IssueNotificationLink | RevokeNotifications
+Command = ProjectCommand | ReviewProject | NotificationCommand
+
+
+@dataclass(frozen=True)
+class Handlers:
+    uow: UnitOfWork
+    reviews: Reviews
+    notifications: Notifications
+    user: User
+    admin: str | None
+    now: float
+
+    def bus(self) -> CommandBus:
+        commands = CommandBus()
+        commands.register(CreateProject, self.create)
+        commands.register(JoinProject, self.join)
+        commands.register(LeaveProject, self.leave)
+        commands.register(AddProposal, self.propose)
+        commands.register(DeleteProject, self.delete)
+        commands.register(ReviewProject, self.review)
+        commands.register(IssueNotificationLink, self.issue)
+        commands.register(RevokeNotifications, self.revoke)
+        return commands
+
+    def _get(self, key: ProjectId) -> Project:
+        project = self.uow.projects.get(key)
         if project is None:
             raise Conflict
-        if action == 'participate' and type(command.get('join')) is bool:
-            if command['join']:
-                project.join(user, now)
-            else:
-                project.leave(user, now)
-        elif action == 'note':
-            proposal = Proposal(user, command.get('body'))
-            user.check_submission_limit(projects.recent(actor, action, now - 60))
-            project.add_proposal(proposal, now)
-        elif action == 'delete':
-            project.delete(user, now)
-        else:
-            raise Invalid
-    if project.pending_events:
-        projects.save(project)
+        return project
 
+    def _save(self, project: Project) -> None:
+        if project.pending_events:
+            self.uow.projects.save(project)
 
-def review(reviews: Reviews, command: dict) -> None:
-    key = ProjectId(command.get('id')).value
-    if type(command.get('reviewed')) is not bool:
-        raise Invalid
-    version = reviews.version(key)
-    if version is None or command.get('updated') != version:
-        raise Conflict
-    reviews.mark(key, version, command['reviewed'])
+    def _check_limit(self, kind: str) -> None:
+        count = self.uow.projects.recent(self.user.address.value, kind, self.now - 60)
+        self.user.check_submission_limit(count)
+
+    def create(self, command: CreateProject) -> None:
+        self._check_limit('create')
+        self._save(Project.create(self.uow.projects.next_id(), self.user, command.description, self.now))
+
+    def join(self, command: JoinProject) -> None:
+        project = self._get(command.project_id)
+        project.join(self.user, self.now)
+        self._save(project)
+
+    def leave(self, command: LeaveProject) -> None:
+        project = self._get(command.project_id)
+        project.leave(self.user, self.now)
+        self._save(project)
+
+    def propose(self, command: AddProposal) -> None:
+        project = self._get(command.project_id)
+        self._check_limit('note')
+        project.add_proposal(Proposal(self.user, command.body), self.now)
+        self._save(project)
+
+    def delete(self, command: DeleteProject) -> None:
+        project = self._get(command.project_id)
+        project.delete(self.user, self.now)
+        self._save(project)
+
+    def review(self, command: ReviewProject) -> None:
+        if self.user.address.value != self.admin:
+            raise Forbidden
+        key = command.project_id.value
+        version = self.reviews.version(key)
+        if version is None or command.updated != version:
+            raise Conflict
+        self.reviews.mark(key, version, command.reviewed)
+
+    def issue(self, command: IssueNotificationLink) -> dict:
+        return self.notifications.issue(self.user.address.value)
+
+    def revoke(self, command: RevokeNotifications) -> dict:
+        self.notifications.revoke(self.user.address.value)
+        return self.notifications.status(self.user.address.value)
 
 
 def account(uow: UnitOfWork, reviews: Reviews, views: Views, notifications: Notifications, *,
-            actor: str, admin: str | None, private: bool, command: dict | None,
+            actor: str, admin: str | None, private: bool, command: Command | NotificationStatus | None,
             now: float) -> dict:
     if not actor or (private and actor != admin):
         raise Forbidden
-    if not private and command is not None and command.get('action') == 'notify':
-        operation = command.get('op')
-        if operation == 'link':
-            return notifications.issue(actor)
-        if operation == 'revoke':
-            notifications.revoke(actor)
-        elif operation != 'status':
-            raise Invalid
+    if command is not None and private != isinstance(command, ReviewProject):
+        raise Forbidden
+    user = User(StellarAddress(actor))
+    if isinstance(command, NotificationStatus):
         return notifications.status(actor)
+    if isinstance(command, NotificationCommand):
+        # The notification adapter owns its short-lived transactions.
+        return Handlers(uow, reviews, notifications, user, admin, now).bus().dispatch(command)
     with uow as transaction:
         if command is not None:
-            if private:
-                review(reviews, command)
-            else:
-                change(transaction.projects, actor, command, now)
+            Handlers(transaction, reviews, notifications, user, admin, now).bus().dispatch(command)
         views.visit(actor, now)
         result = views.dashboard() if private else views.listing(actor)
         transaction.commit()
