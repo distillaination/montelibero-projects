@@ -147,6 +147,35 @@ with uow as transaction:
 
 Репозиторий сравнивает загруженную версию с текущей в условии SQL UPDATE перед записью изменений или удалением. При несовпадении транзакция откатывается вместе с историей и Outbox. После фиксации `Project.version` отражает сохранённую версию. Повторная инициализация базы оставляет существующие версии на месте.
 
+## Интеграционные события
+
+[Контракт Python](backend/contracts.py) использует только стандартную библиотеку. [JSON Schema версии 1](contracts/project-event-v1.schema.json) описывает данные для других систем. [Преобразователь](backend/application/integration.py) связывает внутренние события с темами. Новые доменные типы требуют явного добавления в эту таблицу.
+
+| Доменное событие | Тема контракта |
+| --- | --- |
+| `ProjectCreated` | `projects.created` |
+| `ParticipantJoined` | `projects.participant_joined` |
+| `ParticipantLeft` | `projects.participant_left` |
+| `ProposalAdded` | `projects.proposal_added` |
+| `ProjectDeleted` | `projects.deleted` |
+
+Пример подписки в `backend/bootstrap.py` до запуска сервера
+
+```python
+from .contracts import IntegrationEvent, Topic
+
+def on_proposal(delivery_id: str, message: IntegrationEvent):
+    logging.getLogger('uvicorn.error').info('Proposal event %s', message.event_id)
+
+bus.integration.subscribe('proposal-observer', Topic.PROPOSAL, on_proposal)
+```
+
+Укажите `None` вместо темы для получения всех пяти типов. Обработчик может получить JSON через `message.to_json()`. Для чтения используйте `IntegrationEvent.from_json(payload)`. Встроенный подписчик `integration:operations-log` пишет технические метаданные локально. Публичный HTTP API и отправка внешним получателям не включены.
+
+Сообщение содержит тему, независимую версию схемы, время в секундах Unix, номер проекта и версию сохранения. Несколько изменений за один вызов `save` имеют одинаковую `project_version`. Для удаления передаётся версия удаления. Адрес автора, состав участников, текст карточки и уточнений в контракт не входят.
+
+Интеграционный `event_id` — стабильный UUIDv5 по теме и UUID исходного доменного события. Он одинаков для всех получателей. `causation_id` указывает на доменное событие, `correlation_id` сохраняет всю цепочку. Для каждого подписчика запись создаётся в общей транзакции с проектом и доменным Outbox. Префикс `integration:` зарезервирован для интеграционных очередей. Inbox, повторные попытки, DLQ и возврат в очередь работают так же, как для доменных событий. Версии контрактов двух шин независимы.
+
 ## Подписка на события
 
 В `backend/bootstrap.py` зарегистрируйте обработчик до вызова `start()`. Например, для вступлений в проект можно добавить

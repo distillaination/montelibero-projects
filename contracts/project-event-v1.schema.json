@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Montelibero Projects integration event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["topic", "schema_version", "event_id", "correlation_id", "causation_id", "occurred_at", "project_id", "project_version"],
+  "properties": {
+    "topic": {"enum": ["projects.created", "projects.participant_joined", "projects.participant_left", "projects.proposal_added", "projects.deleted"]},
+    "schema_version": {"const": 1},
+    "event_id": {"type": "string", "format": "uuid"},
+    "correlation_id": {"type": "string", "format": "uuid"},
+    "causation_id": {"type": "string", "format": "uuid"},
+    "occurred_at": {"type": "number", "description": "Unix time in seconds"},
+    "project_id": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+    "project_version": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+  }
+}

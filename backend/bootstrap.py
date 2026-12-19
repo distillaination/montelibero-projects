@@ -7,6 +7,7 @@ import time
 from . import settings
 from .application.ports import EventBus
 from .domain.events import ProjectEvent
+from .contracts import IntegrationEvent
 from .domain.exceptions import Invalid, Forbidden
 from .domain.value_objects import ProjectDescription, ProjectId
 from .application import use_cases as application
@@ -21,8 +22,16 @@ def log_event(delivery_id: str, event: ProjectEvent):
         event.causation_id, delivery_id)
 
 
+def log_integration(delivery_id: str, event: IntegrationEvent):
+    logging.getLogger('uvicorn.error').info(
+        'Integration %s schema_version=%s event_id=%s correlation_id=%s causation_id=%s delivery=%s',
+        event.topic.value, event.schema_version, event.event_id, event.correlation_id,
+        event.causation_id, delivery_id)
+
+
 bus = EventBus()
 bus.subscribe('operations-log', ProjectEvent, log_event)
+bus.integration.subscribe('operations-log', None, log_integration)
 
 
 def start() -> None:

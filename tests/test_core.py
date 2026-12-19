@@ -5,6 +5,8 @@ import sqlite3
 import tempfile
 from unittest.mock import patch
 from backend import settings
+from backend.contracts import IntegrationEvent, Topic, UnsupportedContractVersion
+from backend.application.integration import translate
 from backend.application.ports import EventBus
 from backend.domain.events import ProjectEvent
 from backend.infrastructure.persistence import sqlite_store as store
@@ -552,7 +554,9 @@ class OutboxTests(unittest.TestCase):
                     bootstrap.account(BOB, False, stale)
             self.assertEqual(bootstrap.account(BOB, False, dict(join, version=2))['ideas'][0]['version'], 2)
             self.assertEqual(self.reader.execute('SELECT count(*) FROM events').fetchone(), (2,))
-            self.assertEqual(self.reader.execute('SELECT count(*) FROM outbox').fetchone(), (2,))
+            self.assertEqual(dict(self.reader.execute(
+                'SELECT subscriber,count(*) FROM outbox GROUP BY subscriber')),
+                {'operations-log': 2, 'integration:operations-log': 2})
             bootstrap.account(BOB, False, dict(join, join=False, version=2))
             with self.assertRaises(Conflict):
                 bootstrap.account(ALICE, False, dict(action='delete', id=1, version=1))
@@ -563,6 +567,93 @@ class OutboxTests(unittest.TestCase):
         for value in (None, True, False, 0, -1, 1.0, '1', 2**63):
             with self.assertRaises(Invalid):
                 parse_command(dict(action='note', id=1, body='test', version=value))
+
+
+    def test_integration_contract_is_minimal_and_scoped(self):
+        self.bus.subscribe('same', ProjectEvent, self.record)
+        self.bus.integration.subscribe('same', None, self.record)
+        self.bus.integration.subscribe('joined', Topic.JOINED, self.record)
+        with self.assertRaises(ValueError):
+            self.bus.subscribe('integration:same', ProjectEvent, self.record)
+        with self.assertRaises(ValueError):
+            self.bus.integration.subscribe('same', None, self.record)
+        workers = {}
+        self.bus.start(workers.__setitem__)
+        with self.assertRaises(RuntimeError):
+            self.bus.integration.subscribe('late', None, self.record)
+        with self.uow as uow:
+            uow.projects.save(self.project)
+            self.project.join(self.user, 2)
+            self.project.add_proposal(Proposal(self.user, 'secret note'), 3)
+            uow.projects.save(self.project)
+            originals = self.project.pending_events
+            self.assertFalse(self.reader.execute('SELECT * FROM outbox').fetchall())
+            uow.commit()
+        rows = self.reader.execute("""SELECT payload FROM outbox
+            WHERE subscriber='integration:same' ORDER BY seq""").fetchall()
+        self.assertEqual(len(rows), 3)
+        for (payload,), source, version in zip(rows, originals, (1, 2, 2)):
+            fields = json.loads(payload)
+            self.assertEqual(set(fields), {'schema_version', 'topic', 'event_id', 'causation_id',
+                                          'correlation_id', 'occurred_at', 'project_id', 'project_version'})
+            self.assertNotIn(ALICE, payload)
+            self.assertNotIn('secret note', payload)
+            message = IntegrationEvent.from_json(payload)
+            self.assertEqual(message, translate(source, version))
+            self.assertEqual(message.project_version, version)
+            self.assertEqual(message.causation_id, source.event_id)
+            self.assertEqual(message.correlation_id, source.correlation_id)
+            self.assertNotEqual(message.event_id, source.event_id)
+        for name, handler in workers.items():
+            while store.deliver_one(self.reader, name, handler):
+                pass
+        external = [e for _, e in self.seen if isinstance(e, IntegrationEvent)]
+        self.assertEqual([e.topic for e in external],
+                         [Topic.CREATED, Topic.JOINED, Topic.PROPOSAL, Topic.JOINED])
+        self.assertEqual(external[1].event_id, external[3].event_id)
+        self.assertEqual(len(self.seen), 7)
+
+    def test_integration_all_topics_and_strict_validation(self):
+        for cls, topic in ((ParticipantLeft, Topic.LEFT), (ProjectDeleted, Topic.DELETED)):
+            event = translate(cls(self.key, self.actor, 12), 3)
+            self.assertEqual(event.topic, topic)
+            self.assertEqual(IntegrationEvent.from_json(event.to_json()), event)
+        fields = json.loads(event.to_json())
+        for version in (True, 2, '1'):
+            with self.assertRaises(UnsupportedContractVersion):
+                IntegrationEvent.from_json(json.dumps(dict(fields, schema_version=version)))
+        with self.assertRaises(TypeError):
+            IntegrationEvent.from_json(json.dumps(dict(fields, actor=ALICE)))
+
+    def test_integration_failure_rolls_back_both_queues(self):
+        self.bus.integration.subscribe('sink', None, self.record)
+        self.writer.execute("""CREATE TRIGGER reject_contract BEFORE INSERT ON outbox
+            WHEN NEW.subscriber='integration:sink' BEGIN SELECT RAISE(ABORT, 'fail'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.enqueue()
+        for table in ('outbox', 'ideas', 'events', 'project_cards'):
+            self.assertFalse(self.reader.execute(f'SELECT * FROM {table}').fetchall())
+
+    def test_integration_replay_and_inbox(self):
+        self.bus.integration.subscribe('sink', None, self.record)
+        self.enqueue()
+        name = 'integration:sink'
+        with self.writer:
+            self.writer.execute('UPDATE outbox SET attempts=4 WHERE subscriber=?', (name,))
+        def fail(token, message):
+            self.record(token, message)
+            raise RuntimeError()
+        with self.assertLogs('uvicorn.error', level='ERROR'):
+            self.assertTrue(store.deliver_one(self.reader, name, fail))
+        store.init()
+        self.assertTrue(store.requeue(self.writer, self.seen[0][0]))
+        with self.writer:
+            self.writer.execute("""INSERT INTO outbox(subscriber,delivery_id,kind,payload)
+                SELECT subscriber,'copy',kind,payload FROM outbox WHERE subscriber=?""", (name,))
+        self.assertTrue(store.deliver_one(self.reader, name, self.record))
+        self.assertTrue(store.deliver_one(self.reader, name, self.record))
+        self.assertEqual(len(self.seen), 2)
+        self.assertEqual(self.seen[0], self.seen[1])
 
 
 class ProjectionTests(unittest.TestCase):
@@ -774,3 +865,17 @@ class ContextBoundaryTests(unittest.TestCase):
         adapter.issue.assert_called_once_with(BOB)
         with self.assertRaises(LookupError):
             bus.dispatch(commands.ReviewProject(ProjectId(1), 100, True))
+
+
+class IntegrationSchemaTests(unittest.TestCase):
+    def test_published_contract_matches_serializer(self):
+        from pathlib import Path
+        path = Path(__file__).resolve().parents[1] / 'contracts/project-event-v1.schema.json'
+        schema = json.loads(path.read_text())
+        source = ParticipantJoined(ProjectId(42), StellarAddress(ALICE), 123)
+        payload = json.loads(translate(source, 3).to_json())
+        self.assertEqual(set(schema['required']), set(payload))
+        self.assertEqual(set(schema['properties']), set(payload))
+        self.assertFalse(schema['additionalProperties'])
+        self.assertEqual(set(schema['properties']['topic']['enum']), {t.value for t in Topic})
+        self.assertEqual(schema['properties']['schema_version']['const'], payload['schema_version'])

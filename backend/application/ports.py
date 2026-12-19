@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 import logging
 from uuid import UUID, uuid4
 from typing import Callable, Protocol, TypeVar
+from .integration import PREFIX, IntegrationBus
 from ..domain.events import MessageTrace, ProjectEvent, message_scope
 
 
@@ -14,13 +15,14 @@ class EventBus:
     """Subscriptions are configured once, before serving requests."""
 
     def __init__(self):
+        self.integration = IntegrationBus()
         self._subscriptions = {}
         self._started = False
 
     def subscribe(self, name: str, event_type: type[ProjectEvent], handler: EventHandler):
         if self._started:
             raise RuntimeError('subscriptions already started')
-        if not name or name in self._subscriptions:
+        if not name or name.startswith(PREFIX) or name in self._subscriptions:
             raise ValueError('subscriber needs a unique stable name')
         if not issubclass(event_type, ProjectEvent) or not callable(handler):
             raise TypeError('expected a project event type and a callable')
@@ -36,6 +38,7 @@ class EventBus:
         self._started = True
         for name, (_, handler) in self._subscriptions.items():
             launch(name, handler)
+        self.integration.start(launch)
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -10,6 +10,8 @@ from contextlib import closing
 
 from ... import settings
 from ...application.ports import EventBus, EventHandler
+from ...application.integration import PREFIX, IntegrationHandler
+from ...contracts import IntegrationEvent
 from ..integrations import consent
 from ...domain.entities import Participation, Project, Proposal, User, require_deletable
 from ...domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
@@ -297,7 +299,7 @@ class SQLiteProjectRepository:
                                  for n, at in project.proposals[note_count:]])
             self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)',
                             (key, changes[-1].at))
-        self.stage(project, changes)
+        self.stage(project, changes, expected + 1)
         self._remember(project, expected + 1)
 
 
@@ -318,8 +320,8 @@ class SQLiteUnitOfWork:
         self.db.execute("""INSERT INTO visits VALUES(?,?,?) ON CONFLICT(account)
                            DO UPDATE SET last=excluded.last""", (actor, at, at))
 
-    def _stage(self, project, changes):
-        self._batches.append((project, changes))
+    def _stage(self, project, changes, revision):
+        self._batches.append((project, changes, revision))
 
     def __exit__(self, exc_type, exc, tb):
         if self._active:
@@ -330,25 +332,26 @@ class SQLiteUnitOfWork:
     def commit(self):
         if not self._active:
             raise RuntimeError('no active transaction')
-        for _, changes in self._batches:
+        for _, changes, revision in self._batches:
             for event in changes:
-                self._record(event)
-        for key in dict.fromkeys(project.id.value for project, _ in self._batches):
+                self._record(event, revision)
+        for key in dict.fromkeys(project.id.value for project, _, _ in self._batches):
             SQLiteReviews(self.db).invalidate(key)
             refresh_project_projections(self.db, key)
         self.db.commit()
         self._active = False
-        for project, changes in self._batches:
+        for project, changes, _ in self._batches:
             project.acknowledge(len(changes))
 
-    def _record(self, event: ProjectEvent):
+    def _record(self, event: ProjectEvent, revision: int):
         self.db.execute('INSERT INTO events VALUES(?,?,?,?)',
                         (event.actor.value, event.kind, event.project_id.value, event.at))
+        insert = 'INSERT INTO outbox(subscriber,delivery_id,kind,payload) VALUES(?,?,?,?)'
         payload = encode_event(event)
         for name in self.bus.recipients(event):
-            self.db.execute(
-                'INSERT INTO outbox(subscriber,delivery_id,kind,payload) VALUES(?,?,?,?)',
-                (name, uuid.uuid4().hex, event.kind, payload))
+            self.db.execute(insert, (name, uuid.uuid4().hex, event.kind, payload))
+        for name, topic, body in self.bus.integration.deliveries(event, revision):
+            self.db.execute(insert, (name, uuid.uuid4().hex, topic, body))
 
 
 class SQLiteReviews:
@@ -475,7 +478,7 @@ def _failed(db, name, delivery_id, attempts, error) -> bool:
     return False
 
 
-def deliver_one(db, name: str, handler: EventHandler) -> bool:
+def deliver_one(db, name: str, handler: EventHandler | IntegrationHandler) -> bool:
     """One worker per subscriber. True means the queue advanced."""
     row = db.execute(
         'SELECT delivery_id,kind,payload,attempts,retry_at FROM outbox '
@@ -484,7 +487,12 @@ def deliver_one(db, name: str, handler: EventHandler) -> bool:
         return False
     delivery_id, kind, payload, attempts, _ = row
     try:
-        event = decode_event(kind, payload)
+        if name.startswith(PREFIX):
+            event = IntegrationEvent.from_json(payload)
+            if event.topic.value != kind:
+                raise ValueError('topic does not match payload')
+        else:
+            event = decode_event(kind, payload)
     except Exception as error:
         return _failed(db, name, delivery_id, attempts + 1, error)
     key = (name, str(event.event_id))
@@ -517,7 +525,7 @@ def requeue(db, delivery_id: str) -> bool:
     return True
 
 
-def launch_worker(name: str, handler: EventHandler):
+def launch_worker(name: str, handler: EventHandler | IntegrationHandler):
     def run():
         while True:
             try:
