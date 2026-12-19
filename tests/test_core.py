@@ -656,6 +656,65 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(self.seen[0], self.seen[1])
 
 
+    def test_delivery_monitor_trace_and_privacy(self):
+        from backend import bootstrap, observability
+        self.bus.integration.subscribe('sink', None, self.record)
+        self.enqueue()
+        with patch.object(settings, 'ADMIN', ALICE):
+            with self.assertRaises(Forbidden):
+                bootstrap.monitor(BOB)
+            with self.assertRaises(Invalid):
+                bootstrap.monitor(ALICE, 'invalid')
+            trace = bootstrap.monitor(ALICE, str(self.created.correlation_id))['trace']
+        self.assertEqual(len(trace), 2)
+        self.assertEqual(trace[1]['causation_id'], trace[0]['event_id'])
+        self.assertEqual(trace[0]['state'], 'queued')
+        self.assertTrue(store.deliver_one(self.reader, 'test', self.record))
+        def fail(*args):
+            raise RuntimeError('sensitive text')
+        with self.assertLogs('uvicorn.error', level='WARNING'):
+            self.assertFalse(store.deliver_one(self.reader, 'integration:sink', fail))
+        report = observability.snapshot(self.reader)
+        queues = {q['subscriber']: q for q in report['queues']}
+        self.assertEqual(queues['test']['delivered'], 1)
+        self.assertIsNotNone(queues['test']['avg_ms'])
+        self.assertEqual(queues['integration:sink']['retrying'], 1)
+        self.assertEqual(queues['integration:sink']['failures'], 1)
+        for private in (ALICE, 'тест', 'польза', 'sensitive text', 'payload'):
+            self.assertNotIn(private, json.dumps(report, ensure_ascii=False))
+        with self.writer:
+            self.writer.execute('UPDATE outbox SET attempts=4,retry_at=0')
+        with self.assertLogs('uvicorn.error', level='ERROR'):
+            self.assertTrue(store.deliver_one(self.reader, 'integration:sink', fail))
+        dead = observability.snapshot(self.reader)['dead'][0]
+        self.assertEqual(dead['error_type'], 'RuntimeError')
+        self.assertTrue(store.requeue(self.writer, dead['delivery_id']))
+        self.assertTrue(store.deliver_one(self.reader, 'integration:sink', self.record))
+        chain = observability.snapshot(self.reader, str(self.created.correlation_id))
+        self.assertFalse(chain['dead'])
+        self.assertEqual([r['state'] for r in chain['trace']],
+                         ['queued', 'queued', 'delivered', 'retry', 'dead', 'requeued', 'delivered'])
+        self.assertFalse(observability.snapshot(self.reader, str(UUID(int=0)))['trace'])
+
+    def test_trace_retention_protects_pending_and_rolls_back_with_delivery(self):
+        from backend import observability
+        self.enqueue()
+        with self.writer:
+            self.writer.execute('UPDATE delivery_trace SET at=0')
+            observability.prune(self.writer, 31 * observability.DAY)
+        self.assertEqual(self.reader.execute('SELECT count(*) FROM delivery_trace').fetchone()[0], 1)
+        self.writer.execute("""CREATE TRIGGER reject_delivery BEFORE DELETE ON outbox
+            BEGIN SELECT RAISE(ABORT, 'fail'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.deliver_one(self.reader, 'test', self.record)
+        self.assertEqual(self.reader.execute('SELECT state FROM delivery_trace').fetchall(), [('queued',)])
+        self.writer.execute('DROP TRIGGER reject_delivery')
+        store.deliver_one(self.reader, 'test', self.record)
+        with self.writer:
+            observability.prune(self.writer, 31 * observability.DAY)
+        self.assertEqual(self.reader.execute('SELECT state FROM delivery_trace').fetchall(), [('delivered',)])
+
+
 class ProjectionTests(unittest.TestCase):
     def setUp(self):
         from pathlib import Path

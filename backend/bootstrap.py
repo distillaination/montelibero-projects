@@ -42,6 +42,14 @@ def start() -> None:
         consent.start(settings.DB)
 
 
+def monitor(actor: str, correlation_id: str | None = None) -> dict:
+    application.moderation.require_admin(actor, settings.ADMIN)
+    try:
+        return sqlite_store.SQLiteQueries().monitor(correlation_id)
+    except ValueError as exc:
+        raise Invalid from exc
+
+
 def public_list() -> dict:
     queries = application.QueryHandlers(sqlite_store.SQLiteQueries(), '', settings.ADMIN)
     return queries.execute(application.ListProjects())

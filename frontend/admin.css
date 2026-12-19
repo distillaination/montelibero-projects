@@ -23,3 +23,16 @@ summary{cursor:pointer;color:var(--green);font-weight:600}
 details p{font-size:13px;overflow-wrap:anywhere}
 small{display:block;color:var(--grey)}
 @media(max-width:600px){nav button{padding:12px}.scroll{border:none;background:none}table,tbody,tr,td{display:block}thead{display:none}tr{background:white;border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}td{padding:7px 0}td:first-child{max-width:none;font-weight:bold}td:nth-child(n+2):nth-child(-n+7){display:flex;justify-content:space-between;text-align:right;gap:8px}td[data-label]:before{content:attr(data-label);color:var(--grey)}td:last-child{border:0}}
+main:has(#eventsView:not([hidden])){width:min(94%,1050px)}
+.eventHeading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#eventsView h2{margin:28px 0 16px}
+#eventsView .hint{margin:12px 0 18px;font-size:15px}
+#queues{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:14px}
+.queueBox,.traceRow{background:white;border:1px solid var(--line);border-radius:12px;padding:16px;overflow-wrap:anywhere;min-width:0}
+.queueBox h3,.queueBox p{margin:0 0 8px}
+.queueBox dl{display:grid;grid-template-columns:1fr auto;gap:7px 12px;font-size:15px;margin-bottom:0}
+.queueBox dd{font-weight:600;margin:0;text-align:right;font-variant-numeric:tabular-nums}
+.warning{color:#982e16;font-weight:600}
+.traceRow{margin:8px 0;font-size:15px}
+.traceRow small{font-weight:400;margin:4px 0 0}
+.traceRow button{text-align:left;overflow-wrap:anywhere;white-space:normal;max-width:100%}

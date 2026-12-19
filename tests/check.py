@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     assert page.locator('article').count()==1
     print('PASS: additions, authorship, protected delete, confirmation, persistence')
     assert not page.locator('#adminLink').count()
-    for path in ('admin','admin/','admin/data','admin/ui.js','admin/ui.css'):
+    for path in ('admin','admin/','admin/data','admin/data?monitor=1','admin/ui.js','admin/ui.css'):
         for who in ('',a,b):
             resp=page.request.get(url+path,headers={'X-Auth-Account':who})
             assert resp.status==403,(path,who,resp.status)
@@ -205,6 +205,22 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.click('#cardsTab')
     page.wait_for_selector('article')
     print('PASS: restricted users, names, history, responsive table')
+    page.click('#eventsTab')
+    page.wait_for_selector('#traceRows details')
+    assert page.locator('#queues .queueBox').count()==2
+    page.locator('#traceRows summary').first.click()
+    page.locator('#traceRows button').first.click()
+    page.wait_for_selector('text=Этапы цепочки в порядке выполнения.')
+    assert len(page.input_value('#chain'))==36
+    page.set_viewport_size({'width':360,'height':800})
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+    page.fill('#chain','invalid')
+    page.click('#traceForm button:first-of-type')
+    page.wait_for_selector('text=Введите корректный UUID цепочки.')
+    page.click('#resetChain')
+    page.wait_for_selector('#traceRows details')
+    assert page.request.get(url+'account?monitor=1',headers={'X-Auth-Account':a}).status==403
+    print('PASS: admin-only queue metrics, trace lookup, mobile and invalid UUID')
     browser.close()
     server.should_exit=True
     thread.join(5)

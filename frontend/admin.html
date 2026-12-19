@@ -8,7 +8,8 @@
 <body><header><a class="brand" href="/projects/">← Общие дела</a><a href="/gate/logout">Выйти</a></header>
 <main><h1>Панель администратора</h1>
 <nav aria-label="Разделы панели"><button id="cardsTab" aria-pressed="true">Карточки</button>
-<button id="usersTab" aria-pressed="false">Пользователи</button></nav>
+<button id="usersTab" aria-pressed="false">Пользователи</button>
+<button id="eventsTab" aria-pressed="false">События</button></nav>
 <p id="error" role="alert" hidden></p>
 <section id="cardsView">
 <p class="hint">Отметки видны только вам. После обновления карточка снова попадёт в список «К проверке».</p>
@@ -25,5 +26,19 @@
 <button id="refreshUsers" class="light">Обновить</button></div>
 <div class="scroll"><table><thead><tr><th>Пользователь</th><th>Telegram</th><th>MonteNetBot</th><th>Дней с визита</th><th>Дела</th><th>Уточнения</th><th>Участия</th><th>Действия</th></tr></thead><tbody id="users"></tbody></table></div>
 <p id="noUsers" hidden>Пользователей не найдено.</p>
+</section>
+<section id="eventsView" hidden>
+<div class="eventHeading"><h2>Очереди</h2><button id="refreshEvents" class="light">Обновить</button></div>
+<p id="eventTime" class="hint" role="status"></p>
+<div id="queues"></div>
+<section id="deadSection" hidden><h2>Недоставленные сообщения</h2>
+<p class="hint">Последние 50 записей. Для повторного запуска используйте идентификатор доставки.</p>
+<div id="deadRows"></div></section>
+<h2>История доставки</h2>
+<form id="traceForm" class="search">
+<label>Идентификатор цепочки (correlation_id)<input id="chain" type="search" placeholder="UUID цепочки" maxlength="36" autocomplete="off"></label>
+<button>Найти</button><button type="button" class="light" id="resetChain">Все</button>
+</form>
+<p id="traceHint" class="hint"></p><div id="traceRows"></div>
 </section>
 </main></body></html>

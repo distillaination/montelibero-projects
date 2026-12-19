@@ -115,13 +115,88 @@ function drawUsers(){
   }
   $('noUsers').hidden=!!$('users').childElementCount;
 }
-function tab(users){
-  $('usersView').hidden=!users;
-  $('cardsView').hidden=users;
-  $('cardsTab').setAttribute('aria-pressed',String(!users));
-  $('usersTab').setAttribute('aria-pressed',String(users));
+function tab(selected){
+  for(const name of ['cards','users','events']){
+    $(name+'View').hidden=name!==selected;
+    $(name+'Tab').setAttribute('aria-pressed',String(name===selected));
+  }
+  if(selected==='events')refreshEvents();
 }
-$('cardsTab').onclick=()=>tab(false);
-$('usersTab').onclick=()=>tab(true);
+for(const name of ['cards','users','events'])$(name+'Tab').onclick=()=>tab(name);
 $('person').oninput=drawUsers;
 $('refreshUsers').onclick=()=>load();
+
+const states={queued:'В очереди',delivered:'Доставлено',duplicate:'Дубль пропущен',
+  dead:'Не доставлено',retry:'Повтор назначен',requeued:'Возвращено в очередь'};
+const seconds=n=>n==null?'—':n<60?n+' с':n<3600?Math.floor(n/60)+' мин':Math.floor(n/3600)+' ч';
+const eventTime=t=>new Date(t*1000).toLocaleString('ru',{dateStyle:'short',timeStyle:'medium'});
+function queueCard(q){
+  const box=el('section','','queueBox');
+  const stale=q.heartbeat_seconds==null||q.heartbeat_seconds>15;
+  box.append(el('h3',q.subscriber),el('p',q.heartbeat_seconds==null?'Нет сигнала обработчика':
+    'Последняя проверка '+seconds(q.heartbeat_seconds)+' назад',stale?'warning':'meta'));
+  const list=el('dl','');
+  for(const [label,value] of [
+    ['В очереди',q.pending],['Из них с повтором',q.retrying],['Старейшее в очереди',seconds(q.oldest_seconds)],
+    ['Недоставлено',q.dead],['Доставлено за сутки',q.delivered],['Ошибок за сутки',q.failures],
+    ['Дублей за сутки',q.duplicates],['Среднее время обработки за сутки',q.avg_ms==null?'—':q.avg_ms+' мс']
+  ])list.append(el('dt',label),el('dd',value,label==='Недоставлено'&&value?'warning':''));
+  box.append(list);
+  return box;
+}
+function traceRow(row){
+  const box=el('details','','traceRow');
+  const title=el('summary',(states[row.state]||'Не доставлено')+' · '+row.kind);
+  title.append(el('small',eventTime(row.at??row.failed_at)+' · '+row.subscriber));
+  box.append(title);
+  for(const [label,value] of [['Доставка',row.delivery_id],['Событие',row.event_id],
+    ['Причина',row.causation_id],['Попытка',row.attempt??row.attempts],
+    ['Ошибка',row.error_type],['Время обработки, мс',row.elapsed_ms]]){
+    if(value!=null&&value!==0)box.append(el('p',label+' · '+value));
+  }
+  if(row.correlation_id){
+    const link=el('button','Цепочка · '+row.correlation_id,'link');
+    link.onclick=()=>{$('chain').value=row.correlation_id;findChain();$('traceForm').scrollIntoView({block:'center'})};
+    box.append(link);
+  }
+  return box;
+}
+let traceId='',monitorRequest=0;
+function findChain(){
+  traceId=$('chain').value.trim();
+  refreshEvents();
+}
+async function refreshEvents(){
+  const request=++monitorRequest;
+  const params=new URLSearchParams({monitor:'1'});
+  if(traceId)params.set('correlation_id',traceId);
+  try{
+    const response=await fetch('/projects/admin/data?'+params,{redirect:'manual',cache:'no-store'});
+    if(!response.ok)throw Error(response.status);
+    const result=await response.json();
+    if(request!==monitorRequest||$('eventsView').hidden)return;
+    $('eventTime').textContent='Обновлено '+eventTime(result.at)+'. Автообновление каждые 15 секунд.';
+    $('queues').replaceChildren(...result.queues.map(queueCard));
+    if(!result.queues.length)$('queues').append(el('p','Пока нет данных об очередях.'));
+    $('deadSection').hidden=!result.dead.length;
+    $('deadRows').replaceChildren(...result.dead.map(traceRow));
+    $('traceHint').textContent=!result.trace.length?'За последние 30 дней записей не найдено.':
+      traceId?(result.truncated?'Первые 500 записей цепочки.':'Этапы цепочки в порядке выполнения.'):'Последние 50 записей за 30 дней. Откройте запись для просмотра цепочки.';
+    const open=new Set([...$('traceRows').querySelectorAll('details[open]')].map(n=>n.dataset.key));
+    $('traceRows').replaceChildren(...result.trace.map(row=>{
+      const item=traceRow(row);
+      item.dataset.key=[row.delivery_id,row.state,row.at].join('/');
+      item.open=open.has(item.dataset.key);
+      return item;
+    }));
+  }catch(e){
+    if(request!==monitorRequest)return;
+    $('eventTime').textContent=e.message==='400'?'Введите корректный UUID цепочки.':'Диагностика недоступна. Проверьте вход и обновите данные.';
+    for(const id of ['queues','deadRows','traceRows','traceHint'])$(id).replaceChildren();
+    $('deadSection').hidden=true;
+  }
+}
+$('traceForm').onsubmit=e=>{e.preventDefault();findChain()};
+$('resetChain').onclick=()=>{$('chain').value='';findChain()};
+$('refreshEvents').onclick=refreshEvents;
+setInterval(()=>{if(!document.hidden&&!$('eventsView').hidden)refreshEvents()},15000);

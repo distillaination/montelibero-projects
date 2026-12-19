@@ -8,7 +8,7 @@ import sqlite3
 import time
 from contextlib import closing
 
-from ... import settings
+from ... import settings, observability
 from ...application.ports import EventBus, EventHandler
 from ...application.integration import PREFIX, IntegrationHandler
 from ...contracts import IntegrationEvent
@@ -90,6 +90,7 @@ def init():
             SELECT c.id FROM project_cards c JOIN reviewed r
             ON r.idea=c.id AND r.version=c.updated;
         """)
+        observability.init(db)
         rebuild_projections(db)
 
 
@@ -347,11 +348,16 @@ class SQLiteUnitOfWork:
         self.db.execute('INSERT INTO events VALUES(?,?,?,?)',
                         (event.actor.value, event.kind, event.project_id.value, event.at))
         insert = 'INSERT INTO outbox(subscriber,delivery_id,kind,payload) VALUES(?,?,?,?)'
+        def enqueue(name, kind, body, message):
+            token = uuid.uuid4().hex
+            self.db.execute(insert, (name, token, kind, body))
+            observability.queued(self.db, name, token, kind, message)
+
         payload = encode_event(event)
         for name in self.bus.recipients(event):
-            self.db.execute(insert, (name, uuid.uuid4().hex, event.kind, payload))
+            enqueue(name, event.kind, payload, event)
         for name, topic, body in self.bus.integration.deliveries(event, revision):
-            self.db.execute(insert, (name, uuid.uuid4().hex, topic, body))
+            enqueue(name, topic, body, IntegrationEvent.from_json(body))
 
 
 class SQLiteReviews:
@@ -384,6 +390,9 @@ class SQLiteQueries:
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
             return query(db, *args)
+
+    def monitor(self, correlation_id=None) -> dict:
+        return self._read(observability.snapshot, correlation_id)
 
     def listing(self, actor: str) -> dict:
         return self._read(listing, actor)
@@ -466,6 +475,7 @@ def _failed(db, name, delivery_id, attempts, error) -> bool:
                 SELECT delivery_id,subscriber,kind,payload,?, ?, ? FROM outbox WHERE delivery_id=?""",
                 (attempts, time.time(), error_type, delivery_id))
             db.execute('DELETE FROM outbox WHERE delivery_id=?', (delivery_id,))
+            observability.transition(db, delivery_id, 'dead', attempts, error_type)
         _log.error('Dead letter %s for %s after %d attempts (%s)',
                    delivery_id, name, attempts, error_type)
         return True
@@ -473,6 +483,7 @@ def _failed(db, name, delivery_id, attempts, error) -> bool:
     with db:
         db.execute('UPDATE outbox SET attempts=?,retry_at=? WHERE delivery_id=?',
                    (attempts, time.time() + delay, delivery_id))
+        observability.transition(db, delivery_id, 'retry', attempts, error_type)
     _log.warning('Delivery %s to %s failed (%s), retry in %ds',
                  delivery_id, name, error_type, delay)
     return False
@@ -497,18 +508,22 @@ def deliver_one(db, name: str, handler: EventHandler | IntegrationHandler) -> bo
         return _failed(db, name, delivery_id, attempts + 1, error)
     key = (name, str(event.event_id))
     seen = db.execute('SELECT 1 FROM inbox WHERE subscriber=? AND event_id=?', key).fetchone()
+    started = time.monotonic()
     if not seen:
         try:
             with message_scope(event.correlation_id, event.event_id):
                 handler(delivery_id, event)
         except Exception as error:
             return _failed(db, name, delivery_id, attempts + 1, error)
+    elapsed = round((time.monotonic() - started) * 1000, 3)
     # A storage fault must roll back both writes, not count as a handler failure.
     with db:
         if not seen:
             db.execute('INSERT INTO inbox(subscriber,event_id,processed_at) VALUES(?,?,?)',
                        (*key, time.time()))
         db.execute('DELETE FROM outbox WHERE delivery_id=?', (delivery_id,))
+        observability.transition(db, delivery_id, 'duplicate' if seen else 'delivered',
+                                 attempts + 1, elapsed_ms=elapsed)
     return True
 
 
@@ -522,6 +537,7 @@ def requeue(db, delivery_id: str) -> bool:
         if not result.rowcount:
             return False
         db.execute('DELETE FROM dead_letters WHERE delivery_id=?', (delivery_id,))
+        observability.transition(db, delivery_id, 'requeued', 0)
     return True
 
 
@@ -531,7 +547,9 @@ def launch_worker(name: str, handler: EventHandler | IntegrationHandler):
             try:
                 with closing(sqlite3.connect(settings.DB)) as db:
                     while True:
-                        if not deliver_one(db, name, handler):
+                        advanced = deliver_one(db, name, handler)
+                        observability.heartbeat(name)
+                        if not advanced:
                             time.sleep(1)
             except sqlite3.Error as error:
                 _log.error('Outbox %s unavailable (%s)', name, type(error).__name__)

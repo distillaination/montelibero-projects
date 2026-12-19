@@ -64,7 +64,16 @@ def account_response(user: str, private: bool, payload: dict | None = None) -> R
 @get(['/account', '/admin/data'])
 async def read_account(request: Request) -> Response:
     private = request.url.path.rstrip('/').endswith('/admin/data')
-    return await sync_to_thread(account_response, identity(request, private), private)
+    user = identity(request, private)
+    if request.query_params.get('monitor') == '1':
+        if not private:
+            raise HTTPException(status_code=403)
+        try:
+            result = await sync_to_thread(app.monitor, user, request.query_params.get('correlation_id'))
+            return Response(result, headers=HEADERS)
+        except (Invalid, Forbidden) as exc:
+            raise HTTPException(status_code=ERRORS[type(exc)]) from exc
+    return await sync_to_thread(account_response, user, private)
 
 
 @post(['/account', '/admin/data'], status_code=200)
