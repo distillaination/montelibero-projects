@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 from .events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
-                     ProjectDeleted, ProposalAdded)
+                     ProjectDeleted, ProjectEvent, ProposalAdded)
 from .exceptions import Conflict, Forbidden, RateLimited
 from .value_objects import ProjectDescription, ProjectId, StellarAddress, text
 
@@ -40,49 +40,72 @@ def require_deletable(owner: str, actor: str, has_notes: bool, has_others: bool)
 
 class Project:
     def __init__(self, key: ProjectId, author: User, description: ProjectDescription,
-                 participants=(), proposals=()):
+                 created_at: float, participants=(), proposals=()):
         self.id = key
         self.author = author
         self.description = description
-        self._participants = set(participants)
-        self._proposals = set(proposals)
+        self.created_at = created_at
+        self._participants = dict.fromkeys(participants)
+        self._proposals = dict(proposals)
+        self._events: list[ProjectEvent] = []
         self._deleted = False
 
     @classmethod
     def create(cls, key: ProjectId, author: User, description: ProjectDescription,
-               now: float) -> tuple['Project', ProjectCreated]:
-        return cls(key, author, description), ProjectCreated(key, author.address, now, description)
+               now: float) -> 'Project':
+        project = cls(key, author, description, now)
+        project._events.append(ProjectCreated(key, author.address, now, description))
+        return project
+
+    @property
+    def pending_events(self) -> tuple[ProjectEvent, ...]:
+        return tuple(self._events)
+
+    def acknowledge(self, count: int) -> None:
+        del self._events[:count]
+
+    @property
+    def participants(self) -> tuple[Participation, ...]:
+        return tuple(self._participants)
+
+    @property
+    def proposals(self) -> tuple[tuple[Proposal, float], ...]:
+        return tuple(self._proposals.items())
+
+    @property
+    def deleted(self) -> bool:
+        return self._deleted
 
     def _active(self) -> None:
         if self._deleted:
             raise Conflict
 
-    def join(self, user: User, now: float) -> ParticipantJoined | None:
+    def join(self, user: User, now: float) -> None:
         self._active()
         member = Participation(user)
         if member in self._participants:
-            return None
-        self._participants.add(member)
-        return ParticipantJoined(self.id, user.address, now)
+            return
+        self._participants[member] = None
+        self._events.append(ParticipantJoined(self.id, user.address, now))
 
-    def leave(self, user: User, now: float) -> ParticipantLeft | None:
+    def leave(self, user: User, now: float) -> None:
         self._active()
         member = Participation(user)
         if member not in self._participants:
-            return None
-        self._participants.remove(member)
-        return ParticipantLeft(self.id, user.address, now)
+            return
+        del self._participants[member]
+        self._events.append(ParticipantLeft(self.id, user.address, now))
 
-    def add_proposal(self, proposal: Proposal, now: float) -> ProposalAdded | None:
+    def add_proposal(self, proposal: Proposal, now: float) -> None:
         self._active()
         if proposal in self._proposals:
-            return None
-        self._proposals.add(proposal)
-        return ProposalAdded(self.id, proposal.author.address, now, proposal.body)
+            return
+        self._proposals[proposal] = now
+        self._events.append(ProposalAdded(self.id, proposal.author.address, now, proposal.body))
 
-    def delete(self, user: User, now: float) -> ProjectDeleted:
+    def delete(self, user: User, now: float) -> None:
         self._active()
         require_deletable(self.author.address.value, user.address.value, bool(self._proposals),
                           any(p.user != self.author for p in self._participants))
         self._deleted = True
-        return ProjectDeleted(self.id, user.address, now)
+        self._events.append(ProjectDeleted(self.id, user.address, now))

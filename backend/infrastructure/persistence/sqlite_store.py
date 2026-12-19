@@ -136,21 +136,35 @@ def dashboard(db):
     return result
 
 
-class SQLiteCards:
-    def __init__(self, db: sqlite3.Connection, bus: EventBus):
-        self.bus = bus
-        self.db = db
+class SQLiteProjectRepository:
+    """One instance per transaction. Keep a snapshot of persisted collections."""
 
-    def load(self, key: ProjectId) -> Project | None:
+    def __init__(self, db: sqlite3.Connection, stage):
+        self.db = db
+        self.stage = stage
+        self._loaded = {}
+        self._snapshots = {}
+
+    def get(self, key: ProjectId) -> Project | None:
+        if key in self._loaded:
+            project = self._loaded[key]
+            return None if project.deleted else project
         args = (key.value,)
-        row = self.db.execute('SELECT author,body,benefit FROM ideas WHERE id=?', args).fetchone()
+        row = self.db.execute('SELECT author,body,benefit,created FROM ideas WHERE id=?', args).fetchone()
         if row is None:
             return None
-        members = self.db.execute('SELECT person FROM people WHERE idea=?', args)
-        notes = self.db.execute('SELECT author,body FROM notes WHERE idea=?', args)
-        return Project(key, User(StellarAddress(row[0])), ProjectDescription(row[1], row[2]),
-                       (Participation(User(StellarAddress(a))) for a, in members),
-                       (Proposal(User(StellarAddress(a)), body) for a, body in notes))
+        members = self.db.execute('SELECT person FROM people WHERE idea=? ORDER BY rowid', args)
+        notes = self.db.execute('SELECT author,body,created FROM notes WHERE idea=? ORDER BY rowid', args)
+        project = Project(key, User(StellarAddress(row[0])), ProjectDescription(row[1], row[2]), row[3],
+                          (Participation(User(StellarAddress(a))) for a, in members),
+                          ((Proposal(User(StellarAddress(a)), body), at) for a, body, at in notes))
+        self._remember(project)
+        return project
+
+    def _remember(self, project: Project):
+        self._loaded[project.id] = project
+        self._snapshots[project.id] = (project.participants, len(project.proposals),
+                                       len(project.pending_events))
 
     def next_id(self) -> ProjectId:
         # BEGIN IMMEDIATE serializes allocation. Never reuse IDs seen by stale tabs.
@@ -163,33 +177,89 @@ class SQLiteCards:
         return self.db.execute(f'SELECT count(*) FROM {table} WHERE author=? AND created>?',
                                (actor, since)).fetchone()[0]
 
-    def save(self, event: ProjectEvent) -> None:
-        key, actor, at = event.project_id.value, event.actor.value, event.at
-        match event:
-            case ProjectCreated(description=description):
-                result = self.db.execute("""
-                    INSERT INTO ideas VALUES(?,?,?,?,?)
-                    ON CONFLICT(author,body) DO NOTHING""",
-                    (key, actor, description.body, description.benefit, int(at)))
-                if not result.rowcount:
-                    return
-            case ProposalAdded(body=body):
-                self.db.execute('INSERT INTO notes VALUES(?,?,?,?)', (key, actor, body, int(at)))
-            case ParticipantJoined():
-                self.db.execute('INSERT INTO people VALUES(?,?)', (key, actor))
-            case ParticipantLeft():
-                self.db.execute('DELETE FROM people WHERE idea=? AND person=?', (key, actor))
-            case ProjectDeleted():
-                self.db.execute('INSERT INTO retired VALUES(?)', (key,))
-                for table in ('people', 'reviewed', 'activity'):
-                    self.db.execute(f'DELETE FROM {table} WHERE idea=?', (key,))
-                self.db.execute('DELETE FROM ideas WHERE id=?', (key,))
-            case _:
-                raise TypeError(type(event))
-        if not isinstance(event, ProjectDeleted):
-            self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)', (key, at))
-        self.db.execute('INSERT INTO events VALUES(?,?,?,?)', (actor, event.kind, key, at))
+    def save(self, project: Project) -> None:
+        if not self.db.in_transaction:
+            raise RuntimeError('save requires an active unit of work')
+        key = project.id.value
+        if project.id in self._loaded and self._loaded[project.id] is not project:
+            raise Conflict
+        members, note_count, offset = self._snapshots.get(project.id, ((), 0, 0))
+        changes = project.pending_events[offset:]
+        if not changes:
+            return
+        if project.id not in self._loaded:
+            if not isinstance(changes[0], ProjectCreated) or key != self.next_id().value:
+                raise Conflict
+            result = self.db.execute("""
+                INSERT INTO ideas VALUES(?,?,?,?,?)
+                ON CONFLICT(author,body) DO NOTHING""",
+                (key, project.author.address.value, project.description.body,
+                 project.description.benefit, int(project.created_at)))
+            if not result.rowcount:
+                return
+        if project.deleted:
+            self.db.execute('INSERT INTO retired VALUES(?)', (key,))
+            for table in ('people', 'reviewed', 'activity'):
+                self.db.execute(f'DELETE FROM {table} WHERE idea=?', (key,))
+            self.db.execute('DELETE FROM ideas WHERE id=?', (key,))
+        else:
+            current = project.participants
+            # Keep the longest prefix already in row order, including leave/rejoin batches.
+            previous = iter(members)
+            retained = set()
+            for member in current:
+                if member not in previous:
+                    break
+                retained.add(member)
+            self.db.executemany('DELETE FROM people WHERE idea=? AND person=?',
+                                [(key, m.user.address.value) for m in set(members) - retained])
+            self.db.executemany('INSERT INTO people VALUES(?,?)',
+                                [(key, m.user.address.value) for m in current if m not in retained])
+            self.db.executemany('INSERT INTO notes VALUES(?,?,?,?)',
+                                [(key, n.author.address.value, n.body, int(at))
+                                 for n, at in project.proposals[note_count:]])
+            self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)',
+                            (key, changes[-1].at))
+        self.stage(project, changes)
+        self._remember(project)
 
+
+class SQLiteUnitOfWork:
+    def __init__(self, db: sqlite3.Connection, bus: EventBus):
+        self.db = db
+        self.bus = bus
+        self._active = False
+
+    def __enter__(self):
+        self.db.execute('BEGIN IMMEDIATE')
+        self._active = True
+        self._batches = []
+        self.projects = SQLiteProjectRepository(self.db, self._stage)
+        return self
+
+    def _stage(self, project, changes):
+        self._batches.append((project, changes))
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._active:
+            self.db.rollback()
+            self._active = False
+        self._batches.clear()
+
+    def commit(self):
+        if not self._active:
+            raise RuntimeError('no active transaction')
+        for _, changes in self._batches:
+            for event in changes:
+                self._record(event)
+        self.db.commit()
+        self._active = False
+        for project, changes in self._batches:
+            project.acknowledge(len(changes))
+
+    def _record(self, event: ProjectEvent):
+        self.db.execute('INSERT INTO events VALUES(?,?,?,?)',
+                        (event.actor.value, event.kind, event.project_id.value, event.at))
         fields = asdict(event)
         fields['event_id'] = str(event.event_id)
         payload = json.dumps(fields)
@@ -197,6 +267,11 @@ class SQLiteCards:
             self.db.execute(
                 'INSERT INTO outbox(subscriber,delivery_id,kind,payload) VALUES(?,?,?,?)',
                 (name, uuid.uuid4().hex, event.kind, payload))
+
+
+class SQLiteReviews:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
 
     def version(self, key: int) -> float | None:
         row = self.db.execute('SELECT updated FROM activity WHERE idea=?', (key,)).fetchone()

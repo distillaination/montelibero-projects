@@ -37,11 +37,8 @@ def public_list() -> dict:
 
 def account(actor: str, private: bool, command: dict | None) -> dict:
     with closing(sqlite3.connect(settings.DB)) as db, db:
-        # Notification operations manage their own short-lived transactions.
-        if private or command is None or command.get('action') != 'notify':
-            db.execute('BEGIN IMMEDIATE')
         return application.account(
-            sqlite_store.SQLiteCards(db, bus), sqlite_store.SQLiteViews(db),
-            sqlite_store.SQLiteNotifications(db), actor=actor, private=private,
-            admin=settings.ADMIN, command=command, now=time.time(),
+            sqlite_store.SQLiteUnitOfWork(db, bus), sqlite_store.SQLiteReviews(db),
+            sqlite_store.SQLiteViews(db), sqlite_store.SQLiteNotifications(db),
+            actor=actor, private=private, admin=settings.ADMIN, command=command, now=time.time(),
         )
