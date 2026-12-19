@@ -34,7 +34,8 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
             assert False
         except urllib.error.HTTPError as e: assert e.code==code
     browser=p.chromium.launch()
-    page=browser.new_page(viewport=dict(width=360,height=800))
+    context=browser.new_context(viewport=dict(width=360,height=800))
+    page=context.new_page()
     page.set_default_timeout(4000)
     page.goto(url)
     page.wait_for_selector('#new:enabled')
