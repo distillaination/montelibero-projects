@@ -155,19 +155,43 @@ function showSubscription(allowed){
   $('botLink').hidden=$('linkInfo').hidden=true;
   $('botLink').removeAttribute('href');
 }
+async function notifyRequest(op){
+    const response=await fetch('/projects/account',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'notify',op})});
+    if(!response.ok)throw Error();
+    return response.json();
+}
+function botUrl(token){
+  if(!/^[a-zA-Z0-9_-]{32}$/.test(token))throw Error();
+  return 'https://t.me/MonteNetBot?start=projects_'+token;
+}
+async function openTelegram(button,status){
+  if(button.disabled)return;
+  button.disabled=true;
+  status.textContent='Открываем Telegram…';
+  try{
+    const result=await notifyRequest('link');
+    if(result.allowed){
+      status.textContent='Подписка уже включена.';
+      button.hidden=true;
+      return;
+    }
+    location.assign(botUrl(result.token));
+  }catch{
+    button.disabled=false;
+    status.textContent='Не удалось получить ссылку. Попробуйте ещё раз.';
+  }
+}
 async function subscription(op){
   if(checking || $('profile').hidden)return;
   checking=true;
   $('subscription').disabled=true;
   try{
-    const response=await fetch('/projects/account',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({action:'notify',op})});
-    if(!response.ok)throw Error();
-    const result=await response.json();
+    const result=await notifyRequest(op);
     if(op==='status'&&!result.allowed&&!$('botLink').hidden)return;
     showSubscription(result.allowed);
     if(op==='link'&&result.token){
-      $('botLink').href='https://t.me/MonteNetBot?start=projects_'+result.token;
+      $('botLink').href=botUrl(result.token);
       $('botLink').hidden=$('linkInfo').hidden=false;
       $('subscription').textContent='Обновить ссылку';
     }
@@ -254,10 +278,19 @@ function drawBanners(state,cards){
       const name=item.kind==='name';
       box.append(node('p',name?'Укажите имя в BSN, чтобы участники видели его вместо адреса Stellar.':
         'Подпишитесь на новые дела и изменения. Рассылка пока не запущена.'));
-      const link=node('a',name?'Указать имя в BSN':'Перейти к подписке','bannerAction');
-      link.href=name?'https://bsn.expert/editor/profile':'/projects/profile/';
-      if(name){link.target='_blank';link.rel='noopener noreferrer'}
-      box.append(link);
+      if(name){
+        const link=node('a','Указать имя в BSN','bannerAction');
+        link.href='https://bsn.expert/editor/profile';
+        link.target='_blank';
+        link.rel='noopener noreferrer';
+        box.append(link);
+      }else{
+        const button=node('button','Подписаться в Telegram','bannerAction');
+        const status=node('span','');
+        status.setAttribute('role','status');
+        button.onclick=()=>openTelegram(button,status);
+        box.append(button,status);
+      }
     }
     if(item.kind!=='telegram'){
       const never=node('button','Больше не показывать','link never');

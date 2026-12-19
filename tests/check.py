@@ -85,6 +85,21 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
         assert reply('check',[a])=='expired'
     page.click('#backToProjects')
     page.wait_for_selector('#new:enabled')
+    with closing(sqlite3.connect(settings.DB)) as db:
+        key=consent.issue(db,a)['token']
+        page.reload()
+        page.wait_for_selector('.banner.telegram .bannerAction')
+        assert db.execute('SELECT digest FROM notify_links WHERE account=?',(a,)).fetchone()[0]=='start:'+consent.digest(key)
+        page.route('https://t.me/**',lambda route: route.fulfill(status=200,content_type='text/plain',body='mock bot'))
+        page.click('.banner.telegram .bannerAction')
+        page.wait_for_url('https://t.me/MonteNetBot?start=projects_*')
+        key=page.url.split('projects_')[1]
+        assert reply('check',[a])=='yes' and reply('check',[a])=='expired'
+        page.goto(url)
+        page.wait_for_selector('#new:enabled')
+        assert not page.locator('.banner.telegram').count()
+        consent.revoke(db,a)
+    print('PASS: banner opens a one-time Telegram link directly, no token rotation on render')
     print('PASS: private profile, one-step Telegram subscription, mismatch, replay and revoke')
     page.click('#new')
     page.fill('#body','<b>Предложение</b>')
