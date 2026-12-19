@@ -2,7 +2,7 @@
 import os, hashlib, json, pwd, re, secrets, socket, socketserver, sqlite3, struct, threading, time
 from contextlib import closing
 
-SOCKET='\0projects-consent-demo-v1'
+SOCKET='\0' + os.environ.get('PROJECTS_BOT_SOCKET', 'projects-consent-demo-v1')
 def init(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS notify_links(account TEXT PRIMARY KEY,digest TEXT UNIQUE,expires INTEGER);

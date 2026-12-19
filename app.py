@@ -8,8 +8,8 @@ from contextlib import closing
 BASE = Path(__file__).parent
 DATA = Path(os.environ.get('PROJECTS_DATA', BASE / 'data'))
 DB = str(DATA / 'list.db')
-SOCK = str(DATA / 'http.sock')
-GRAPH = DATA / 'graph.json'
+SOCK = os.environ.get('PROJECTS_SOCKET', str(DATA / 'http.sock'))
+GRAPH = Path(os.environ.get('PROJECTS_GRAPH', DATA / 'graph.json'))
 ORIGIN = os.environ.get('PROJECTS_ORIGIN', 'http://127.0.0.1:18763')
 ADMIN = os.environ.get('PROJECTS_ADMIN') or None
 ASSETS = {'': ('index.html','text/html'), 'app.js': ('app.js','text/javascript'),
@@ -161,7 +161,7 @@ def review(db,data):
     db.commit()
     return 200
 
-CONTACT_DIR=DATA / 'contacts'
+CONTACT_DIR=Path(os.environ.get('PROJECTS_CONTACTS', DATA / 'contacts'))
 def snapshot(filename,lifetime):
     p=CONTACT_DIR/filename
     try:

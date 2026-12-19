@@ -1,0 +1,29 @@
+name: Projects CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: projects-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m compileall -q app.py consent.py demo.py
+          node --check app.js
+          node --check admin.js
+      - run: |
+          python3 -m venv .venv
+          .venv/bin/pip install playwright==1.62.0
+          .venv/bin/python -m playwright install --with-deps chromium
+      - run: .venv/bin/python check
