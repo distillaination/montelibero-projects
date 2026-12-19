@@ -315,6 +315,96 @@ class OutboxTests(unittest.TestCase):
             uow.projects.save(p)
 
 
+    def enqueue(self, name='test', join=False):
+        self.bus.subscribe(name, ProjectEvent, self.record)
+        if join:
+            self.project.join(self.user, 2)
+        with self.uow as uow:
+            uow.projects.save(self.project)
+            uow.commit()
+
+    def test_inbox_deduplicates_distinct_deliveries_after_restart(self):
+        self.bus.subscribe('other', ProjectEvent, self.record)
+        self.enqueue()
+        with self.writer:
+            self.writer.execute("""
+                INSERT INTO outbox(subscriber,delivery_id,kind,payload)
+                SELECT subscriber,'copy',kind,payload FROM outbox WHERE subscriber='test'""")
+        self.assertTrue(store.deliver_one(self.reader, 'test', self.record))
+        store.init()
+        self.assertTrue(store.deliver_one(self.writer, 'test', self.record))
+        self.assertTrue(store.deliver_one(self.writer, 'other', self.record))
+        self.assertEqual(len(self.seen), 2)
+        self.assertEqual(self.reader.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
+        self.assertEqual(self.reader.execute('SELECT subscriber,event_id FROM inbox ORDER BY subscriber')
+                         .fetchall(), [('other', str(self.created.event_id)), ('test', str(self.created.event_id))])
+
+    def test_retry_limit_unblocks_next_event_and_replay_preserves_ids(self):
+        self.enqueue(join=True)
+        def fail(token, event):
+            self.record(token, event)
+            raise RuntimeError('private details')
+
+        with self.assertLogs('uvicorn.error', level='WARNING') as logs:
+            for index, now in enumerate([100, 101, 103, 107, 115], 1):
+                with patch.object(store.time, 'time', return_value=now):
+                    self.assertEqual(store.deliver_one(self.reader, 'test', fail), index == 5)
+                    if index < 5:
+                        self.assertFalse(store.deliver_one(self.reader, 'test', fail))
+        self.assertNotIn('private details', str(logs.output))
+        self.assertEqual(len(self.seen), 5)
+        token = self.seen[0][0]
+        self.assertEqual(self.writer.execute(
+            'SELECT delivery_id,attempts,error_type FROM dead_letters').fetchall(),
+            [(token, 5, 'RuntimeError')])
+        self.assertEqual(self.writer.execute('SELECT count(*) FROM inbox').fetchone()[0], 0)
+        store.init()
+        self.assertTrue(store.requeue(self.writer, token))
+        self.assertFalse(store.requeue(self.writer, token))
+        self.assertEqual(self.writer.execute('SELECT attempts,retry_at FROM outbox WHERE delivery_id=?',
+                                             (token,)).fetchone(), (0, 0))
+        self.assertTrue(store.deliver_one(self.reader, 'test', self.record))
+        self.assertIsInstance(self.seen[-1][1], ParticipantJoined)
+        self.assertTrue(store.deliver_one(self.reader, 'test', self.record))
+        self.assertEqual(self.seen[-1][0], token)
+        self.assertEqual(self.seen[-1][1].event_id, self.created.event_id)
+        self.assertEqual(self.reader.execute('SELECT count(*) FROM dead_letters').fetchone()[0], 0)
+
+    def test_storage_failure_does_not_ack_or_dead_letter(self):
+        self.enqueue()
+        self.writer.execute("""CREATE TRIGGER reject_ack BEFORE DELETE ON outbox
+            BEGIN SELECT RAISE(ABORT, 'fail'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.deliver_one(self.reader, 'test', self.record)
+        self.assertEqual(self.writer.execute('SELECT attempts FROM outbox').fetchall(), [(0,)])
+        self.assertEqual(self.writer.execute('SELECT count(*) FROM inbox').fetchone()[0], 0)
+        with self.writer:
+            self.writer.execute("UPDATE outbox SET payload='broken', attempts=4")
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.deliver_one(self.reader, 'test', self.record)
+        self.assertEqual(self.writer.execute('SELECT count(*) FROM dead_letters').fetchone()[0], 0)
+        self.writer.execute('DROP TRIGGER reject_ack')
+        with self.assertLogs('uvicorn.error', level='ERROR'):
+            self.assertTrue(store.deliver_one(self.reader, 'test', self.record))
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(self.writer.execute('SELECT error_type FROM dead_letters').fetchone(),
+                         ('JSONDecodeError',))
+
+    def test_failed_requeue_preserves_dead_letter(self):
+        self.enqueue()
+        with self.writer:
+            self.writer.execute("UPDATE outbox SET kind='unknown', attempts=4")
+        with self.assertLogs('uvicorn.error', level='ERROR'):
+            store.deliver_one(self.reader, 'test', self.record)
+        token = self.writer.execute('SELECT delivery_id FROM dead_letters').fetchone()[0]
+        self.writer.execute("""CREATE TRIGGER reject_requeue BEFORE DELETE ON dead_letters
+            BEGIN SELECT RAISE(ABORT, 'fail'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            store.requeue(self.reader, token)
+        self.assertEqual(self.writer.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
+        self.assertEqual(self.writer.execute('SELECT delivery_id FROM dead_letters').fetchone(), (token,))
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self.uow = create_autospec(UnitOfWork, instance=True)

@@ -43,6 +43,13 @@ def init():
             kind TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
             retry_at REAL NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS outbox_fifo ON outbox(subscriber, seq);
+        CREATE TABLE IF NOT EXISTS inbox(
+            subscriber TEXT NOT NULL, event_id TEXT NOT NULL, processed_at REAL NOT NULL,
+            PRIMARY KEY(subscriber, event_id)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS dead_letters(
+            delivery_id TEXT PRIMARY KEY NOT NULL, subscriber TEXT NOT NULL, kind TEXT NOT NULL,
+            payload TEXT NOT NULL, attempts INTEGER NOT NULL, failed_at REAL NOT NULL,
+            error_type TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events(account TEXT, action TEXT, idea INTEGER, at REAL);
         CREATE INDEX IF NOT EXISTS events_by_user ON events(account,at);
         BEGIN IMMEDIATE;
@@ -332,8 +339,32 @@ def decode_event(kind, payload):
     return _EVENT_TYPES[kind](**fields)
 
 
+MAX_ATTEMPTS = 5
+
+
+def _failed(db, name, delivery_id, attempts, error) -> bool:
+    error_type = type(error).__name__
+    if attempts >= MAX_ATTEMPTS:
+        with db:
+            db.execute("""
+                INSERT INTO dead_letters(delivery_id,subscriber,kind,payload,attempts,failed_at,error_type)
+                SELECT delivery_id,subscriber,kind,payload,?, ?, ? FROM outbox WHERE delivery_id=?""",
+                (attempts, time.time(), error_type, delivery_id))
+            db.execute('DELETE FROM outbox WHERE delivery_id=?', (delivery_id,))
+        _log.error('Dead letter %s for %s after %d attempts (%s)',
+                   delivery_id, name, attempts, error_type)
+        return True
+    delay = 2 ** (attempts - 1)
+    with db:
+        db.execute('UPDATE outbox SET attempts=?,retry_at=? WHERE delivery_id=?',
+                   (attempts, time.time() + delay, delivery_id))
+    _log.warning('Delivery %s to %s failed (%s), retry in %ds',
+                 delivery_id, name, error_type, delay)
+    return False
+
+
 def deliver_one(db, name: str, handler: EventHandler) -> bool:
-    """Single consumer per name. Never hold a transaction during a callback."""
+    """One worker per subscriber. True means the queue advanced."""
     row = db.execute(
         'SELECT delivery_id,kind,payload,attempts,retry_at FROM outbox '
         'WHERE subscriber=? ORDER BY seq LIMIT 1', (name,)).fetchone()
@@ -341,17 +372,35 @@ def deliver_one(db, name: str, handler: EventHandler) -> bool:
         return False
     delivery_id, kind, payload, attempts, _ = row
     try:
-        handler(delivery_id, decode_event(kind, payload))
+        event = decode_event(kind, payload)
     except Exception as error:
-        delay = min(300, 2 ** min(attempts, 9))
-        _log.warning('Delivery %s to %s failed (%s), retry in %ds',
-                     delivery_id, name, type(error).__name__, delay)
-        with db:
-            db.execute('UPDATE outbox SET attempts=attempts+1,retry_at=? WHERE delivery_id=?',
-                       (time.time() + delay, delivery_id))
-        return False
+        return _failed(db, name, delivery_id, attempts + 1, error)
+    key = (name, str(event.event_id))
+    seen = db.execute('SELECT 1 FROM inbox WHERE subscriber=? AND event_id=?', key).fetchone()
+    if not seen:
+        try:
+            handler(delivery_id, event)
+        except Exception as error:
+            return _failed(db, name, delivery_id, attempts + 1, error)
+    # A storage fault must roll back both writes, not count as a handler failure.
     with db:
+        if not seen:
+            db.execute('INSERT INTO inbox(subscriber,event_id,processed_at) VALUES(?,?,?)',
+                       (*key, time.time()))
         db.execute('DELETE FROM outbox WHERE delivery_id=?', (delivery_id,))
+    return True
+
+
+def requeue(db, delivery_id: str) -> bool:
+    """Move one failed delivery to the tail, preserving its payload and identity."""
+    with db:
+        result = db.execute("""
+            INSERT INTO outbox(subscriber,delivery_id,kind,payload)
+            SELECT subscriber,delivery_id,kind,payload FROM dead_letters WHERE delivery_id=?""",
+            (delivery_id,))
+        if not result.rowcount:
+            return False
+        db.execute('DELETE FROM dead_letters WHERE delivery_id=?', (delivery_id,))
     return True
 
 
@@ -368,3 +417,30 @@ def launch_worker(name: str, handler: EventHandler):
                 time.sleep(5)
 
     threading.Thread(target=run, name='outbox-' + name, daemon=True).start()
+
+
+def _main():
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description='Inspect and retry failed project deliveries')
+    actions = parser.add_subparsers(dest='action', required=True)
+    actions.add_parser('dead-letters')
+    actions.add_parser('requeue').add_argument('delivery_id')
+    args = parser.parse_args()
+    mode = 'ro' if args.action == 'dead-letters' else 'rw'
+    uri = Path(settings.DB).resolve().as_uri() + '?mode=' + mode
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        if args.action == 'dead-letters':
+            db.row_factory = sqlite3.Row
+            for row in db.execute('SELECT delivery_id,subscriber,kind,attempts,failed_at,error_type '
+                                  'FROM dead_letters ORDER BY failed_at,delivery_id'):
+                print(json.dumps(dict(row)))
+        elif not requeue(db, args.delivery_id):
+            parser.error('unknown or already requeued delivery')
+        else:
+            print('Requeued', args.delivery_id)
+
+
+if __name__ == '__main__':
+    _main()
