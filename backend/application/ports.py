@@ -1,7 +1,10 @@
 """Interfaces used by the application. Each write runs in one transaction."""
+from dataclasses import dataclass, field
+import logging
+from uuid import UUID, uuid4
 from typing import Callable, Protocol, TypeVar
 from ..domain.entities import Project
-from ..domain.events import ProjectEvent
+from ..domain.events import MessageTrace, ProjectEvent, message_scope
 from ..domain.value_objects import ProjectId
 
 
@@ -69,7 +72,12 @@ class EventBus:
             launch(name, handler)
 
 
-C = TypeVar('C')
+@dataclass(frozen=True, kw_only=True)
+class CommandMessage(MessageTrace):
+    command_id: UUID = field(default_factory=uuid4, compare=False)
+
+
+C = TypeVar('C', bound=CommandMessage)
 
 
 class CommandBus:
@@ -83,8 +91,12 @@ class CommandBus:
             raise ValueError(f'duplicate handler for {command_type.__name__}')
         self._handlers[command_type] = handler
 
-    def dispatch(self, command: object) -> dict | None:
+    def dispatch(self, command: CommandMessage) -> dict | None:
         handler = self._handlers.get(type(command))
         if handler is None:
             raise LookupError(f'unregistered command {type(command).__name__}')
-        return handler(command)
+        logging.getLogger('uvicorn.error').info(
+            'Dispatch %s command_id=%s correlation_id=%s causation_id=%s',
+            type(command).__name__, command.command_id, command.correlation_id, command.causation_id)
+        with message_scope(command.correlation_id, command.command_id):
+            return handler(command)

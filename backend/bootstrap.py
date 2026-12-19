@@ -15,8 +15,10 @@ from .infrastructure.persistence import sqlite_store
 
 
 def log_event(delivery_id: str, event: ProjectEvent):
-    logging.getLogger('uvicorn.error').info('Project event %s %s delivery=%s',
-                                            event.kind, event.event_id, delivery_id)
+    logging.getLogger('uvicorn.error').info(
+        'Project event %s schema_version=%s event_id=%s correlation_id=%s causation_id=%s delivery=%s',
+        event.kind, event.schema_version, event.event_id, event.correlation_id,
+        event.causation_id, delivery_id)
 
 
 bus = EventBus()

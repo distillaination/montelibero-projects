@@ -13,7 +13,7 @@ from ...application.ports import EventBus, EventHandler
 from ..integrations import consent
 from ...domain.entities import Participation, Project, Proposal, User, require_deletable
 from ...domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
-                              ProjectDeleted, ProjectEvent, ProposalAdded)
+                              ProjectDeleted, ProjectEvent, ProposalAdded, message_scope)
 from ...domain.exceptions import Conflict, Forbidden
 from ...domain.value_objects import ProjectDescription, ProjectId, StellarAddress
 
@@ -267,9 +267,7 @@ class SQLiteUnitOfWork:
     def _record(self, event: ProjectEvent):
         self.db.execute('INSERT INTO events VALUES(?,?,?,?)',
                         (event.actor.value, event.kind, event.project_id.value, event.at))
-        fields = asdict(event)
-        fields['event_id'] = str(event.event_id)
-        payload = json.dumps(fields)
+        payload = encode_event(event)
         for name in self.bus.recipients(event):
             self.db.execute(
                 'INSERT INTO outbox(subscriber,delivery_id,kind,payload) VALUES(?,?,?,?)',
@@ -325,18 +323,46 @@ _EVENT_TYPES = {cls.kind: cls for cls in (
 _log = logging.getLogger('uvicorn.error')
 
 
+class UnsupportedEventVersion(ValueError):
+    pass
+
+
+def encode_event(event: ProjectEvent) -> str:
+    fields = asdict(event)
+    fields['schema_version'] = event.schema_version
+    for key in ('event_id', 'correlation_id', 'causation_id'):
+        if fields[key] is not None:
+            fields[key] = str(fields[key])
+    return json.dumps(fields)
+
+
+def _upgrade_legacy(kind, payload, fields):
+    # Reuse the original bytes for the pre-UUID fallback used by Inbox.
+    if 'event_id' not in fields:
+        fields['event_id'] = str(uuid.uuid5(uuid.NAMESPACE_URL, f'montelibero-projects:{kind}:{payload}'))
+    fields['correlation_id'] = fields['event_id']
+    fields['causation_id'] = None
+    return 1
+
+
 def decode_event(kind, payload):
     fields = json.loads(payload)
-    if 'event_id' in fields:
-        fields['event_id'] = uuid.UUID(fields['event_id'])
+    event_type = _EVENT_TYPES[kind]
+    if 'schema_version' not in fields:
+        version = _upgrade_legacy(kind, payload, fields)
     else:
-        # Legacy rows share the original serialized payload across subscribers.
-        fields['event_id'] = uuid.uuid5(uuid.NAMESPACE_URL, f'montelibero-projects:{kind}:{payload}')
+        version = fields.pop('schema_version')
+    if type(version) is not int or version != event_type.schema_version:
+        raise UnsupportedEventVersion(kind, version)
+    fields['event_id'] = uuid.UUID(fields['event_id'])
+    fields['correlation_id'] = uuid.UUID(fields['correlation_id'])
+    if fields['causation_id'] is not None:
+        fields['causation_id'] = uuid.UUID(fields['causation_id'])
     fields['project_id'] = ProjectId(**fields['project_id'])
     fields['actor'] = StellarAddress(**fields['actor'])
     if kind == ProjectCreated.kind:
         fields['description'] = ProjectDescription(**fields['description'])
-    return _EVENT_TYPES[kind](**fields)
+    return event_type(**fields)
 
 
 MAX_ATTEMPTS = 5
@@ -379,7 +405,8 @@ def deliver_one(db, name: str, handler: EventHandler) -> bool:
     seen = db.execute('SELECT 1 FROM inbox WHERE subscriber=? AND event_id=?', key).fetchone()
     if not seen:
         try:
-            handler(delivery_id, event)
+            with message_scope(event.correlation_id, event.event_id):
+                handler(delivery_id, event)
         except Exception as error:
             return _failed(db, name, delivery_id, attempts + 1, error)
     # A storage fault must roll back both writes, not count as a handler failure.

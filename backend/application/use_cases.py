@@ -4,26 +4,26 @@ from dataclasses import dataclass
 from ..domain.entities import Project, Proposal, User
 from ..domain.exceptions import Conflict, Forbidden, Invalid
 from ..domain.value_objects import ProjectDescription, ProjectId, StellarAddress, text
-from .ports import CommandBus, Reviews, Notifications, Views, UnitOfWork
+from .ports import CommandBus, CommandMessage, Reviews, Notifications, Views, UnitOfWork
 
 
 @dataclass(frozen=True)
-class CreateProject:
+class CreateProject(CommandMessage):
     description: ProjectDescription
 
 
 @dataclass(frozen=True)
-class JoinProject:
+class JoinProject(CommandMessage):
     project_id: ProjectId
 
 
 @dataclass(frozen=True)
-class LeaveProject:
+class LeaveProject(CommandMessage):
     project_id: ProjectId
 
 
 @dataclass(frozen=True)
-class AddProposal:
+class AddProposal(CommandMessage):
     project_id: ProjectId
     body: str
 
@@ -32,12 +32,12 @@ class AddProposal:
 
 
 @dataclass(frozen=True)
-class DeleteProject:
+class DeleteProject(CommandMessage):
     project_id: ProjectId
 
 
 @dataclass(frozen=True)
-class ReviewProject:
+class ReviewProject(CommandMessage):
     project_id: ProjectId
     updated: float
     reviewed: bool
@@ -50,12 +50,12 @@ class ReviewProject:
 
 
 @dataclass(frozen=True)
-class IssueNotificationLink:
+class IssueNotificationLink(CommandMessage):
     pass
 
 
 @dataclass(frozen=True)
-class RevokeNotifications:
+class RevokeNotifications(CommandMessage):
     pass
 
 

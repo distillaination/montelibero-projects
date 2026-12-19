@@ -235,6 +235,10 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual([event for _, event in self.seen], events)
         self.assertEqual([e.event_id for _, e in self.seen], [e.event_id for e in events])
         self.assertEqual(len({e.event_id for e in events}), len(events))
+        for (_, delivered), original in zip(self.seen, events):
+            self.assertEqual(delivered.schema_version, 1)
+            self.assertEqual(delivered.correlation_id, original.correlation_id)
+            self.assertEqual(delivered.causation_id, original.causation_id)
 
     def test_event_uuid_shared_across_subscribers_only(self):
         other = ProjectCreated(self.key, self.actor, 1, self.created.description)
@@ -255,6 +259,8 @@ class OutboxTests(unittest.TestCase):
         payload = json.dumps(dict(project_id=dict(value=1), actor=dict(value=ALICE), at=1))
         first = store.decode_event('join', payload)
         self.assertEqual(first.event_id.version, 5)
+        self.assertEqual(first.correlation_id, first.event_id)
+        self.assertIsNone(first.causation_id)
         self.assertEqual(first.event_id, store.decode_event('join', payload).event_id)
         self.assertNotEqual(first.event_id, store.decode_event('leave', payload).event_id)
 
@@ -368,6 +374,8 @@ class OutboxTests(unittest.TestCase):
         self.assertTrue(store.deliver_one(self.reader, 'test', self.record))
         self.assertEqual(self.seen[-1][0], token)
         self.assertEqual(self.seen[-1][1].event_id, self.created.event_id)
+        self.assertEqual(self.seen[-1][1].correlation_id, self.created.correlation_id)
+        self.assertEqual(self.seen[-1][1].causation_id, self.created.causation_id)
         self.assertEqual(self.reader.execute('SELECT count(*) FROM dead_letters').fetchone()[0], 0)
 
     def test_storage_failure_does_not_ack_or_dead_letter(self):
@@ -403,6 +411,82 @@ class OutboxTests(unittest.TestCase):
             store.requeue(self.reader, token)
         self.assertEqual(self.writer.execute('SELECT count(*) FROM outbox').fetchone()[0], 0)
         self.assertEqual(self.writer.execute('SELECT delivery_id FROM dead_letters').fetchone(), (token,))
+
+
+    def test_command_event_followup_chain_across_delivery_and_restart(self):
+        self.bus.subscribe('chain', ProjectEvent, self.record)
+        first = parse_command(dict(action='create', body='first', correlation_id='client',
+                                   causation_id='client', command_id='client'))
+        self.assertIsNone(first.causation_id)
+        self.assertIsInstance(first.correlation_id, UUID)
+        self.assertIsInstance(first.command_id, UUID)
+        def execute(command):
+            with self.uow as uow:
+                Handlers(uow, create_autospec(Reviews, instance=True),
+                         create_autospec(Notifications, instance=True), self.user, ALICE, 100
+                         ).bus().dispatch(command)
+                uow.commit()
+
+        execute(first)
+        store.init()
+        following = []
+        def follow(token, event):
+            self.record(token, event)
+            next_command = commands.JoinProject(event.project_id)
+            following.append(next_command)
+            execute(next_command)
+
+        self.assertTrue(store.deliver_one(self.reader, 'chain', follow))
+        self.assertTrue(store.deliver_one(self.reader, 'chain', self.record))
+        created, joined = [event for _, event in self.seen]
+        self.assertIsInstance(created, ProjectCreated)
+        self.assertIsInstance(joined, ParticipantJoined)
+        self.assertEqual(created.causation_id, first.command_id)
+        self.assertEqual(following[0].causation_id, created.event_id)
+        self.assertEqual(joined.causation_id, following[0].command_id)
+        for message in (created, following[0], joined):
+            self.assertEqual(message.correlation_id, first.correlation_id)
+        independent = commands.JoinProject(self.key)
+        self.assertIsNone(independent.causation_id)
+        self.assertNotEqual(independent.correlation_id, first.correlation_id)
+
+    def test_unknown_version_quarantined_without_rewriting_payload(self):
+        self.enqueue()
+        raw = self.reader.execute('SELECT payload FROM outbox').fetchone()[0]
+        fields = json.loads(raw)
+        self.assertEqual(fields['schema_version'], 1)
+        for version in (True, '1', 1.0, None, 0, 2):
+            payload = json.dumps(dict(fields, schema_version=version))
+            with self.assertRaises(store.UnsupportedEventVersion):
+                store.decode_event('create', payload)
+        with self.writer:
+            self.writer.execute('UPDATE outbox SET payload=?,attempts=4', (payload,))
+        with self.assertLogs('uvicorn.error', level='ERROR'):
+            self.assertTrue(store.deliver_one(self.reader, 'test', self.record))
+        self.assertFalse(self.seen)
+        token, saved, error = self.writer.execute(
+            'SELECT delivery_id,payload,error_type FROM dead_letters').fetchone()
+        self.assertEqual(error, 'UnsupportedEventVersion')
+        self.assertEqual(saved, payload)
+        self.assertTrue(store.requeue(self.writer, token))
+        self.assertEqual(self.writer.execute('SELECT payload FROM outbox').fetchone()[0], payload)
+
+    def test_old_uuid_payload_and_failure_scope(self):
+        fields = json.loads(store.encode_event(self.created))
+        for key in ('schema_version', 'correlation_id', 'causation_id'):
+            del fields[key]
+        old = store.decode_event('create', json.dumps(fields))
+        self.assertEqual(old.event_id, self.created.event_id)
+        self.assertEqual(old.correlation_id, old.event_id)
+        self.assertIsNone(old.causation_id)
+        self.enqueue()
+        def fail(token, event):
+            raise RuntimeError()
+        with self.assertLogs('uvicorn.error', level='WARNING'):
+            self.assertFalse(store.deliver_one(self.reader, 'test', fail))
+        independent = commands.JoinProject(self.key)
+        self.assertIsNone(independent.causation_id)
+        self.assertNotEqual(independent.correlation_id, self.created.correlation_id)
 
 
 class CommandTests(unittest.TestCase):
