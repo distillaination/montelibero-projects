@@ -3,7 +3,10 @@ from contextlib import closing
 import sqlite3
 import time
 
-from . import application, consent, settings, sqlite_store
+from . import settings
+from .application import use_cases as application
+from .infrastructure.integrations import consent
+from .infrastructure.persistence import sqlite_store
 
 
 def start() -> None:

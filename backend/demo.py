@@ -5,7 +5,8 @@ from tempfile import TemporaryDirectory
 import uvicorn
 from litestar.response import Redirect, Response
 
-from . import settings, sqlite_store
+from . import settings
+from .infrastructure.persistence import sqlite_store
 from .server import create_app
 
 

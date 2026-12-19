@@ -1,42 +1,37 @@
-"""Use cases. The caller supplies the repositories and the current time."""
-from .domain import Conflict, Forbidden, Invalid, card_id, check_quota, text
+"""Use cases run inside the transaction supplied by the caller."""
+from ..domain.entities import Project, Proposal, User
+from ..domain.exceptions import Conflict, Forbidden, Invalid
+from ..domain.value_objects import ProjectDescription, ProjectId, StellarAddress
 from .ports import Cards, Notifications, Views
 
 
 def change(cards: Cards, actor: str, command: dict, now: float) -> None:
+    user = User(StellarAddress(actor))
     action = command.get('action')
     if action == 'create':
-        body = text(command.get('body'), 2000)
-        benefit = text(command.get('benefit', ''), 1000, optional=True)
-        check_quota(cards.recent(actor, action, now - 60))
-        key = cards.create(actor, body, benefit, int(now))
-        if key is None:
-            return
+        description = ProjectDescription(command.get('body'), command.get('benefit', ''))
+        user.check_submission_limit(cards.recent(actor, action, now - 60))
+        _, event = Project.create(cards.next_id(), user, description, now)
     else:
-        key = card_id(command.get('id'))
-        card = cards.card(key)
-        if card is None:
+        project = cards.load(ProjectId(command.get('id')))
+        if project is None:
             raise Conflict
         if action == 'participate' and type(command.get('join')) is bool:
-            join = command['join']
-            if not cards.participate(key, actor, join):
-                return
-            action = 'join' if join else 'leave'
+            event = project.join(user, now) if command['join'] else project.leave(user, now)
         elif action == 'note':
-            body = text(command.get('body'), 1000)
-            check_quota(cards.recent(actor, action, now - 60))
-            if not cards.note(key, actor, body, int(now)):
-                return
+            proposal = Proposal(user, command.get('body'))
+            user.check_submission_limit(cards.recent(actor, action, now - 60))
+            event = project.add_proposal(proposal, now)
         elif action == 'delete':
-            card.require_deletable(actor)
-            cards.delete(key)
+            event = project.delete(user, now)
         else:
             raise Invalid
-    cards.record(actor, action, key, now)
+    if event is not None:
+        cards.save(event)
 
 
 def review(cards: Cards, command: dict) -> None:
-    key = card_id(command.get('id'))
+    key = ProjectId(command.get('id')).value
     if type(command.get('reviewed')) is not bool:
         raise Invalid
     version = cards.version(key)

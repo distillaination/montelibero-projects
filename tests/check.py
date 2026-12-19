@@ -1,6 +1,8 @@
 import tempfile,threading,urllib.request,urllib.error,json
 import socket, time, uvicorn
-from backend import app, settings, sqlite_store, consent
+from backend import bootstrap as app, settings
+from backend.infrastructure.persistence import sqlite_store
+from backend.infrastructure.integrations import consent
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -199,11 +201,11 @@ with tempfile.TemporaryDirectory() as d:
     settings.DB=d+'/old.db'
     sqlite_store.init()
     db=sqlite3.connect(settings.DB)
-    db.executescript('''
+    db.executescript(f'''
         DROP TABLE activity;
         DROP TABLE migrations;
-        INSERT INTO ideas VALUES(1,'A','one','',1),(2,'B','two','',2);
-        INSERT INTO notes VALUES(1,'B','old note',3);
+        INSERT INTO ideas VALUES(1,'{a}','one','',1),(2,'{b}','two','',2);
+        INSERT INTO notes VALUES(1,'{b}','old note',3);
     ''')
     sqlite_store.init()
     sqlite_store.init()
@@ -215,7 +217,7 @@ with tempfile.TemporaryDirectory() as d:
         return [r['id'] for r in rows]
     assert order()==[1,2]
     def act(action,id,**kw):
-        app.account('A',False,dict(action=action,id=id,**kw))
+        app.account(a,False,dict(action=action,id=id,**kw))
     act('participate',2,join=True)
     assert order()==[2,1]
     act('note',1,body='new note')
@@ -227,6 +229,10 @@ with tempfile.TemporaryDirectory() as d:
     sqlite_store.init()
     assert order()==[2,1]
     act('create',None,body='three')
+    assert order()==[3,2,1]
+    before = db.execute('SELECT * FROM events').fetchall()
+    act('create',None,body=' three ')
+    assert db.execute('SELECT * FROM events').fetchall() == before
     assert order()==[3,2,1]
     db.execute("""CREATE TRIGGER reject_event BEFORE INSERT ON events
                   BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
@@ -242,7 +248,7 @@ with tempfile.TemporaryDirectory() as d:
     print('PASS: migration, participation, new notes, no-op requests, restart, creation')
 
 import runpy
-sync=runpy.run_path('backend/contacts.py')
+sync=runpy.run_path('backend/infrastructure/integrations/contacts.py')
 assert sync['clean']('https://t.me/Test_01')=='Test_01'
 assert not sync['clean']('https://wrong.test')
 with closing(sqlite3.connect(':memory:')) as db:

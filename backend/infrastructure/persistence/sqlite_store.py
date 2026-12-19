@@ -4,8 +4,22 @@ import sqlite3
 import time
 from contextlib import closing
 
-from . import consent, settings
-from .domain import Card
+from ... import settings
+from ..integrations import consent
+from ...domain.entities import Participation, Project, Proposal, User, require_deletable
+from ...domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
+                              ProjectDeleted, ProjectEvent, ProposalAdded)
+from ...domain.exceptions import Conflict, Forbidden
+from ...domain.value_objects import ProjectDescription, ProjectId, StellarAddress
+
+
+def can_delete(owner, actor, notes, people):
+    try:
+        require_deletable(owner, actor, notes, any(person != owner for person in people))
+    except (Forbidden, Conflict):
+        return False
+    return True
+
 
 def init():
     with closing(sqlite3.connect(settings.DB)) as db:
@@ -55,7 +69,7 @@ def listing(db,user):
         notes.setdefault(i,[]).append(dict(author=name(a),body=b,created=t))
     return dict(telegramKnown=telegram_known(user),notifyAllowed=consent.active(db,user),admin=user==settings.ADMIN,me=name(user) if user else None,ideas=[
         dict(id=i,author=name(a),body=b,benefit=h,created=t,updated=updated,
-             notes=notes.get(i,[]),canDelete=Card(a, i in notes, any(person != a for person in people.get(i, []))).can_delete(user),
+             notes=notes.get(i,[]),canDelete=can_delete(a, user, i in notes, people.get(i, [])),
              people=list(map(name,people.get(i,[]))),joined=user in people.get(i,[]))
         for i,a,b,h,t,updated in db.execute('''SELECT i.*,a.updated FROM ideas i
             JOIN activity a ON a.idea=i.id ORDER BY a.updated DESC,i.id DESC''')])
@@ -116,46 +130,54 @@ class SQLiteCards:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
 
-    def card(self, key: int) -> Card | None:
-        row = self.db.execute("""
-            SELECT author, EXISTS(SELECT 1 FROM notes WHERE idea=i.id),
-                   EXISTS(SELECT 1 FROM people WHERE idea=i.id AND person<>i.author)
-            FROM ideas i WHERE id=?""", (key,)).fetchone()
-        return Card(row[0], bool(row[1]), bool(row[2])) if row else None
+    def load(self, key: ProjectId) -> Project | None:
+        args = (key.value,)
+        row = self.db.execute('SELECT author,body,benefit FROM ideas WHERE id=?', args).fetchone()
+        if row is None:
+            return None
+        members = self.db.execute('SELECT person FROM people WHERE idea=?', args)
+        notes = self.db.execute('SELECT author,body FROM notes WHERE idea=?', args)
+        return Project(key, User(StellarAddress(row[0])), ProjectDescription(row[1], row[2]),
+                       (Participation(User(StellarAddress(a))) for a, in members),
+                       (Proposal(User(StellarAddress(a)), body) for a, body in notes))
+
+    def next_id(self) -> ProjectId:
+        # BEGIN IMMEDIATE serializes allocation. Never reuse IDs seen by stale tabs.
+        return ProjectId(self.db.execute("""
+            SELECT max(coalesce((SELECT max(id) FROM ideas),0),
+                       coalesce((SELECT max(id) FROM retired),0))+1""").fetchone()[0])
 
     def recent(self, actor: str, kind: str, since: float) -> int:
         table = {'create': 'ideas', 'note': 'notes'}[kind]
         return self.db.execute(f'SELECT count(*) FROM {table} WHERE author=? AND created>?',
                                (actor, since)).fetchone()[0]
 
-    def create(self, actor: str, body: str, benefit: str, at: int) -> int | None:
-        # Keep retired IDs unavailable to stale browser tabs.
-        result = self.db.execute("""
-            INSERT OR IGNORE INTO ideas(id,author,body,benefit,created)
-            SELECT max(coalesce((SELECT max(id) FROM ideas),0),
-                       coalesce((SELECT max(id) FROM retired),0))+1,?,?,?,?""",
-            (actor, body, benefit, at))
-        return result.lastrowid if result.rowcount else None
-
-    def note(self, key: int, actor: str, body: str, at: int) -> bool:
-        return bool(self.db.execute('INSERT OR IGNORE INTO notes VALUES(?,?,?,?)',
-                                    (key, actor, body, at)).rowcount)
-
-    def participate(self, key: int, actor: str, join: bool) -> bool:
-        sql = ('INSERT OR IGNORE INTO people VALUES(?,?)' if join else
-               'DELETE FROM people WHERE idea=? AND person=?')
-        return bool(self.db.execute(sql, (key, actor)).rowcount)
-
-    def delete(self, key: int) -> None:
-        self.db.execute('INSERT INTO retired VALUES(?)', (key,))
-        for table in ('people', 'reviewed', 'activity'):
-            self.db.execute(f'DELETE FROM {table} WHERE idea=?', (key,))
-        self.db.execute('DELETE FROM ideas WHERE id=?', (key,))
-
-    def record(self, actor: str, action: str, key: int, at: float) -> None:
-        if action != 'delete':
+    def save(self, event: ProjectEvent) -> None:
+        key, actor, at = event.project_id.value, event.actor.value, event.at
+        match event:
+            case ProjectCreated(description=description):
+                result = self.db.execute("""
+                    INSERT INTO ideas VALUES(?,?,?,?,?)
+                    ON CONFLICT(author,body) DO NOTHING""",
+                    (key, actor, description.body, description.benefit, int(at)))
+                if not result.rowcount:
+                    return
+            case ProposalAdded(body=body):
+                self.db.execute('INSERT INTO notes VALUES(?,?,?,?)', (key, actor, body, int(at)))
+            case ParticipantJoined():
+                self.db.execute('INSERT INTO people VALUES(?,?)', (key, actor))
+            case ParticipantLeft():
+                self.db.execute('DELETE FROM people WHERE idea=? AND person=?', (key, actor))
+            case ProjectDeleted():
+                self.db.execute('INSERT INTO retired VALUES(?)', (key,))
+                for table in ('people', 'reviewed', 'activity'):
+                    self.db.execute(f'DELETE FROM {table} WHERE idea=?', (key,))
+                self.db.execute('DELETE FROM ideas WHERE id=?', (key,))
+            case _:
+                raise TypeError(type(event))
+        if not isinstance(event, ProjectDeleted):
             self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)', (key, at))
-        self.db.execute('INSERT INTO events VALUES(?,?,?,?)', (actor, action, key, at))
+        self.db.execute('INSERT INTO events VALUES(?,?,?,?)', (actor, event.kind, key, at))
 
     def version(self, key: int) -> float | None:
         row = self.db.execute('SELECT updated FROM activity WHERE idea=?', (key,)).fetchone()
