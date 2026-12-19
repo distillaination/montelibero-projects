@@ -274,8 +274,6 @@ class SQLiteProjectRepository:
                 (key, expected))
             if result.rowcount != 1:
                 raise Conflict
-            # A change invalidates review even when the clock has not advanced.
-            self.db.execute('DELETE FROM reviewed WHERE idea=?', (key,))
         if project.deleted:
             self.db.execute('INSERT INTO retired VALUES(?)', (key,))
             for table in ('people', 'project_versions', 'activity'):
@@ -336,6 +334,7 @@ class SQLiteUnitOfWork:
             for event in changes:
                 self._record(event)
         for key in dict.fromkeys(project.id.value for project, _ in self._batches):
+            SQLiteReviews(self.db).invalidate(key)
             refresh_project_projections(self.db, key)
         self.db.commit()
         self._active = False
@@ -356,13 +355,18 @@ class SQLiteReviews:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
 
-    def version(self, key: int) -> float | None:
-        row = self.db.execute('SELECT updated FROM activity WHERE idea=?', (key,)).fetchone()
-        return row[0] if row else None
+    def revision(self, key: int) -> tuple[int, float] | None:
+        return self.db.execute("""
+            SELECT v.version,a.updated FROM project_versions v
+            JOIN activity a ON a.idea=v.idea WHERE v.idea=?""", (key,)).fetchone()
 
-    def mark(self, key: int, version: float, reviewed: bool) -> None:
+    def invalidate(self, key: int) -> None:
+        # Even two edits with the same timestamp invalidate the previous review.
+        self.db.execute('DELETE FROM reviewed WHERE idea=?', (key,))
+
+    def mark(self, key: int, updated: float, reviewed: bool) -> None:
         if reviewed:
-            self.db.execute('INSERT OR REPLACE INTO reviewed VALUES(?,?)', (key, version))
+            self.db.execute('INSERT OR REPLACE INTO reviewed VALUES(?,?)', (key, updated))
         else:
             self.db.execute('DELETE FROM reviewed WHERE idea=?', (key,))
 

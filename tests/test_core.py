@@ -15,7 +15,10 @@ from backend.bootstrap import parse_command
 from backend.application import use_cases as commands
 from backend.application.use_cases import account, Handlers
 from backend.application.ports import CommandBus
-from backend.application.ports import ProjectRepository, Reviews, Notifications, ReadModels, UnitOfWork
+from backend.application.projects import ProjectRepository, UnitOfWork
+from backend.application.moderation import Reviews
+from backend.application.notifications import Notifications
+from backend.application.use_cases import ReadModels
 from backend.domain.entities import Project, Proposal, User
 from backend.domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
                                    ProjectDeleted, ProposalAdded)
@@ -108,7 +111,7 @@ class ProjectTests(unittest.TestCase):
         reviews = create_autospec(Reviews, instance=True)
         bus = Handlers(create_autospec(UnitOfWork, instance=True), reviews,
                        create_autospec(Notifications, instance=True), self.alice, ALICE, 100).bus()
-        reviews.version.return_value = 10
+        reviews.revision.return_value = (1, 10)
         with self.assertRaises(Conflict):
             bus.dispatch(parse_command(dict(id=1, updated=9, reviewed=True), private=True))
         reviews.mark.assert_not_called()
@@ -726,3 +729,48 @@ class CommandTests(unittest.TestCase):
                 parse_command(payload)
         with self.assertRaises(Invalid):
             parse_command(dict(id=1, reviewed=1, updated=2), private=True)
+
+
+class ContextBoundaryTests(unittest.TestCase):
+    def test_contexts_depend_only_on_shared_contracts_and_their_domain(self):
+        import ast
+        import inspect
+        from backend.application import projects, moderation, notifications
+        for module in (projects, moderation, notifications):
+            allowed = {'dataclasses', 'typing', '.ports', '..domain.exceptions'}
+            if module != notifications:
+                allowed.add('..domain.value_objects')
+            if module == projects:
+                allowed.add('..domain.entities')
+            for node in ast.walk(ast.parse(inspect.getsource(module))):
+                if isinstance(node, ast.ImportFrom):
+                    self.assertIn('.' * node.level + (node.module or ''), allowed, module.__name__)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertIn(alias.name, allowed, module.__name__)
+
+    def test_moderation_uses_only_revision_and_review_port(self):
+        from backend.application.moderation import ModerationHandlers, ReviewProject
+        reviews = create_autospec(Reviews, instance=True, spec_set=True)
+        reviews.revision.return_value = (2, 100)
+        bus = CommandBus()
+        ModerationHandlers(reviews, ALICE, ALICE).register(bus)
+        with self.assertRaises(Conflict):
+            bus.dispatch(ReviewProject(ProjectId(1), 100, True, expected_version=1))
+        reviews.mark.assert_not_called()
+        bus.dispatch(ReviewProject(ProjectId(1), 100, True, expected_version=2))
+        reviews.mark.assert_called_once_with(1, 100, True)
+        with self.assertRaises(LookupError):
+            bus.dispatch(commands.DeleteProject(ProjectId(1)))
+
+    def test_notification_commands_are_scoped_to_authenticated_actor(self):
+        from backend.application.notifications import NotificationHandlers, IssueNotificationLink
+        adapter = create_autospec(Notifications, instance=True, spec_set=True)
+        with self.assertRaises(Forbidden):
+            NotificationHandlers(adapter, '')
+        bus = CommandBus()
+        NotificationHandlers(adapter, BOB).register(bus)
+        bus.dispatch(IssueNotificationLink())
+        adapter.issue.assert_called_once_with(BOB)
+        with self.assertRaises(LookupError):
+            bus.dispatch(commands.ReviewProject(ProjectId(1), 100, True))
