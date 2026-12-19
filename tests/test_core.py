@@ -17,7 +17,8 @@ from backend.bootstrap import parse_command
 from backend.application import use_cases as commands
 from backend.application.use_cases import account, Handlers
 from backend.application.ports import CommandBus
-from backend.application.projects import ProjectRepository, UnitOfWork
+from backend.application.projects import ProjectRepository
+from backend.application.use_cases import UnitOfWork
 from backend.application.moderation import Reviews
 from backend.application.notifications import Notifications
 from backend.application.use_cases import ReadModels
@@ -865,12 +866,14 @@ class CommandTests(unittest.TestCase):
         self.uow.commit.assert_not_called()
 
     def test_notification_commands_and_status(self):
+        uid = UUID(int=1)
+        self.uow.identify.return_value.user_id = uid
         for op in ('link', 'revoke', 'status'):
             self.run_command(parse_command(dict(action='notify', op=op)))
-        self.notifications.issue.assert_called_once_with(BOB)
-        self.notifications.revoke.assert_called_once_with(BOB)
+        self.notifications.issue.assert_called_once_with(uid)
+        self.notifications.revoke.assert_called_once_with(uid)
         self.assertEqual(self.views.status.call_count, 2)
-        self.uow.__enter__.assert_not_called()
+        self.assertEqual(self.uow.identify.call_count, 3)
 
     def test_unknown_payloads_and_boolean_flags(self):
         for payload in ({}, {'action': []}, {'action': 'notify', 'op': 'other'},
@@ -887,7 +890,7 @@ class ContextBoundaryTests(unittest.TestCase):
         import inspect
         from backend.application import projects, moderation, notifications
         for module in (projects, moderation, notifications):
-            allowed = {'dataclasses', 'typing', '.ports', '..domain.exceptions'}
+            allowed = {'dataclasses', 'typing', 'uuid', '.ports', '..domain.exceptions'}
             if module != notifications:
                 allowed.add('..domain.value_objects')
             if module == projects:
@@ -919,9 +922,9 @@ class ContextBoundaryTests(unittest.TestCase):
         with self.assertRaises(Forbidden):
             NotificationHandlers(adapter, '')
         bus = CommandBus()
-        NotificationHandlers(adapter, BOB).register(bus)
+        NotificationHandlers(adapter, UUID(int=1)).register(bus)
         bus.dispatch(IssueNotificationLink())
-        adapter.issue.assert_called_once_with(BOB)
+        adapter.issue.assert_called_once_with(UUID(int=1))
         with self.assertRaises(LookupError):
             bus.dispatch(commands.ReviewProject(ProjectId(1), 100, True))
 
@@ -938,3 +941,86 @@ class IntegrationSchemaTests(unittest.TestCase):
         self.assertFalse(schema['additionalProperties'])
         self.assertEqual(set(schema['properties']['topic']['enum']), {t.value for t in Topic})
         self.assertEqual(schema['properties']['schema_version']['const'], payload['schema_version'])
+
+
+class LocalUserTests(unittest.TestCase):
+    def setUp(self):
+        from backend import bootstrap
+        from backend.infrastructure.integrations import consent
+        from backend.infrastructure.persistence.users import SQLiteDirectory
+        self.app = bootstrap
+        self.consent = consent
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        config = patch.multiple(settings, DB=folder.name + '/users.db', ADMIN=ALICE)
+        config.start()
+        self.addCleanup(config.stop)
+        store.init()
+        self.db = sqlite3.connect(settings.DB)
+        self.addCleanup(self.db.close)
+        self.directory = SQLiteDirectory(self.db)
+
+    def test_gateway_identity_is_stable_and_private(self):
+        first = self.app.account(BOB, False, None)['profile']
+        user_id = UUID(first['userId'])
+        self.assertEqual(user_id.version, 4)
+        self.assertEqual(self.directory.resolve(user_id), StellarAddress(BOB))
+        store.init()
+        next_profile = self.app.account(BOB, False, dict(action='create', body='abc', userId='fake'))['profile']
+        self.assertEqual(first['userId'], next_profile['userId'])
+        self.assertEqual(first['registeredAt'], next_profile['registeredAt'])
+        self.assertNotEqual(first['userId'], self.app.account(ALICE, False, None)['profile']['userId'])
+        self.assertNotIn('profile', self.app.public_list())
+        self.assertNotIn(str(user_id), json.dumps(self.app.public_list()))
+
+    def test_existing_users_permissions_and_timestamps_migrate_once(self):
+        with self.db:
+            self.db.execute('INSERT INTO visits VALUES(?,?,?)', (ALICE, 12, 14))
+            self.db.execute("INSERT INTO events VALUES(?,'create',1,5)", (BOB,))
+            self.db.execute('INSERT INTO notify_permissions VALUES(?,?,?)', (BOB, 'legacy', 8))
+        store.init()
+        alice = self.directory.get(StellarAddress(ALICE))
+        bob = self.directory.get(StellarAddress(BOB))
+        self.assertEqual((alice.registered_at, alice.last_seen_at), (12, 14))
+        self.assertEqual((bob.registered_at, bob.last_seen_at), (5, None))
+        self.assertEqual(self.db.execute('SELECT * FROM subscriptions').fetchone(),
+                         (str(bob.user_id), 'telegram', 8))
+        store.init()
+        self.assertEqual(self.directory.get(StellarAddress(BOB)), bob)
+        self.assertTrue(self.consent.active(self.db, BOB))
+
+    def test_start_requires_matching_account_and_token_is_single_use(self):
+        def notify(op):
+            return self.app.account(ALICE, False, dict(action='notify', op=op))
+        def start(token, accounts):
+            return self.consent.respond(self.db, dict(token=token, op='check', accounts=accounts))['status']
+        old = notify('link')['token']
+        key = notify('link')['token']
+        self.assertEqual(start(old, [ALICE]), 'expired')
+        self.assertEqual(start(key, []), 'different')
+        self.assertEqual(start(key, [BOB]), 'different')
+        self.assertFalse(notify('status')['allowed'])
+        self.assertEqual(start(key, [BOB, ALICE]), 'yes')
+        self.assertEqual(start(key, [ALICE]), 'expired')
+        self.assertTrue(notify('status')['allowed'])
+        self.assertIsNone(self.db.execute('SELECT nick FROM notify_permissions').fetchone()[0])
+        self.assertFalse(notify('revoke')['allowed'])
+        key = notify('link')['token']
+        notify('revoke')
+        self.assertEqual(start(key, [ALICE]), 'expired')
+
+    def test_legacy_link_and_blocked_user(self):
+        key = self.consent.issue(self.db, BOB)['token']
+        with self.db:
+            self.db.execute('UPDATE notify_links SET digest=?', (self.consent.digest(key),))
+        msg = dict(op='check', token=key, accounts=[BOB])
+        self.assertEqual(self.consent.respond(self.db, msg)['status'], 'ready')
+        self.assertFalse(self.consent.active(self.db, BOB))
+        self.assertEqual(self.consent.respond(self.db, dict(msg, op='no'))['status'], 'no')
+        key = self.consent.issue(self.db, BOB)['token']
+        with self.db:
+            self.db.execute("UPDATE local_users SET status='blocked' WHERE account=?", (BOB,))
+        with self.assertRaises(Forbidden):
+            self.app.account(BOB, False, dict(action='create', body='no'))
+        self.assertEqual(self.consent.respond(self.db, dict(msg, token=key))['status'], 'expired')
+        self.assertFalse(self.consent.active(self.db, BOB))

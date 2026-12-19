@@ -44,6 +44,7 @@ def start() -> None:
 
 def monitor(actor: str, correlation_id: str | None = None) -> dict:
     application.moderation.require_admin(actor, settings.ADMIN)
+    sqlite_store.SQLiteQueries().check_access(actor)
     try:
         return sqlite_store.SQLiteQueries().monitor(correlation_id)
     except ValueError as exc:

@@ -37,3 +37,11 @@ footer span{flex:1 1 220px}
 .link{padding:9px 0;color:var(--green);background:transparent;text-align:left}
 .link:hover{background:transparent;text-decoration:underline}
 .remove{color:#993d30}
+
+#profile{background:white;border:1px solid var(--line);border-radius:14px;padding:14px 18px;overflow-wrap:anywhere}
+#profile summary{cursor:pointer;color:var(--green);font-weight:600}
+#profile h2{margin-top:20px}
+#profile button,#profile a{margin:12px 12px 4px 0}
+#profile a{display:inline-block;font-weight:600}
+#profile [hidden]{display:none}
+#profile small,#linkInfo{font-size:14px;color:var(--grey)}

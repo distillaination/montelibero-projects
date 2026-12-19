@@ -5,13 +5,18 @@ from typing import Protocol
 from ..domain.entities import User
 from ..domain.exceptions import Forbidden, Invalid
 from ..domain.value_objects import StellarAddress
-from . import moderation, notifications, projects
+from . import moderation, notifications, projects, users
 from .moderation import AdminDashboard, ReviewProject, Reviews
-from .notifications import (IssueNotificationLink, NotificationCommand, Notifications,
+from .notifications import (IssueNotificationLink, NotificationCommand, NotificationHandlers, Notifications,
                             NotificationStatus, RevokeNotifications)
 from .ports import CommandBus
 from .projects import (AddProposal, CreateProject, DeleteProject, JoinProject, LeaveProject,
-                       ListProjects, ProjectCommand, UnitOfWork)
+                       ListProjects, ProjectCommand)
+
+
+class UnitOfWork(projects.UnitOfWork, Protocol):
+    def identify(self, actor: str, now: float) -> users.LocalUser: ...
+    def visit(self, actor: str, at: float) -> None: ...
 
 
 class ReadModels(projects.ProjectList, moderation.Dashboard, notifications.NotificationSettings, Protocol):
@@ -52,7 +57,6 @@ class Handlers:
         projects.ProjectHandlers(self.uow, self.user, self.now).register(commands)
         actor = self.user.address.value
         moderation.ModerationHandlers(self.reviews, actor, self.admin).register(commands)
-        notifications.NotificationHandlers(self.notifications, actor).register(commands)
         return commands
 
 
@@ -65,17 +69,28 @@ def account(uow: UnitOfWork, reviews: Reviews, models: ReadModels, notifications
         raise Forbidden
     user = User(StellarAddress(actor))
     queries = QueryHandlers(models, actor, admin)
-    if isinstance(command, NotificationStatus):
-        return queries.execute(command)
-    if isinstance(command, NotificationCommand):
-        # The notification adapter owns its short-lived transactions.
-        result = Handlers(uow, reviews, notifications, user, admin, now).bus().dispatch(command)
+    if isinstance(command, (NotificationStatus, IssueNotificationLink, RevokeNotifications)):
+        with uow as transaction:
+            current = transaction.identify(actor, now)
+            transaction.visit(actor, now)
+            transaction.commit()
+        if isinstance(command, NotificationStatus):
+            return queries.execute(command)
+        bus = CommandBus()
+        notification_handlers = NotificationHandlers(notifications, current.user_id)
+        notification_handlers.register(bus)
+        result = bus.dispatch(command)
         if isinstance(command, IssueNotificationLink):
             return result
         return queries.execute(NotificationStatus())
     with uow as transaction:
+        current = transaction.identify(actor, now)
         if command is not None:
             Handlers(transaction, reviews, notifications, user, admin, now).bus().dispatch(command)
         transaction.visit(actor, now)
         transaction.commit()
-    return queries.execute(AdminDashboard() if private else ListProjects())
+    result = queries.execute(AdminDashboard() if private else ListProjects())
+    if not private:
+        result['profile'] = dict(userId=str(current.user_id), status=current.status.value,
+                                 registeredAt=current.registered_at, lastSeenAt=now)
+    return result

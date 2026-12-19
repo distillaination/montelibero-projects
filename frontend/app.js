@@ -65,6 +65,12 @@ function additions(card,item){
 }
 function render(data){
   me=data.me;
+  $('profile').hidden=!data.profile;
+  if(data.profile){
+    $('profileName').textContent=me+' · Регистрация '+new Date(data.profile.registeredAt*1000).toLocaleDateString('ru');
+    $('userId').textContent='ID · '+data.profile.userId;
+    showSubscription(data.notifyAllowed);
+  }
   $('adminLink')?.remove();
   if(data.admin){
     const link=node('a','Панель администратора');
@@ -130,6 +136,36 @@ async function load(payload){
     document.querySelectorAll('button').forEach(b=>b.disabled=false);
   }
 }
+let subscribed=false,checking=false;
+function showSubscription(allowed){
+  subscribed=allowed;
+  $('permission').textContent=allowed?'Подписка включена.':'Вы не подписаны.';
+  $('subscription').textContent=allowed?'Отписаться':'Получить ссылку для подписки';
+  $('botLink').hidden=$('linkInfo').hidden=true;
+  $('botLink').removeAttribute('href');
+}
+async function subscription(op){
+  if(checking || $('profile').hidden)return;
+  checking=true;
+  $('subscription').disabled=true;
+  try{
+    const response=await fetch('account',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'notify',op})});
+    if(!response.ok)throw Error();
+    const result=await response.json();
+    if(op==='status'&&!result.allowed&&!$('botLink').hidden)return;
+    showSubscription(result.allowed);
+    if(op==='link'&&result.token){
+      $('botLink').href='https://t.me/MonteNetBot?start=projects_'+result.token;
+      $('botLink').hidden=$('linkInfo').hidden=false;
+      $('subscription').textContent='Обновить ссылку';
+    }
+  }catch{
+    $('permission').textContent='Не удалось проверить подписку. Обновите страницу.';
+  }finally{checking=false;$('subscription').disabled=false}
+}
+$('subscription').onclick=()=>subscription(subscribed?'revoke':'link');
+window.addEventListener('focus',()=>{if($('profile').open)subscription('status')});
 $('new').onclick=()=>me?toggle(form.hidden):login.click();
 $('cancel').onclick=()=>toggle(false);
 $('body').oninput=()=>$('body').setCustomValidity('');

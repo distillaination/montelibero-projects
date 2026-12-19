@@ -9,6 +9,8 @@ import time
 from contextlib import closing
 
 from ... import settings, observability
+from ...application.users import identify
+from . import users
 from ...application.ports import EventBus, EventHandler
 from ...application.integration import PREFIX, IntegrationHandler
 from ...contracts import IntegrationEvent
@@ -90,6 +92,7 @@ def init():
             SELECT c.id FROM project_cards c JOIN reviewed r
             ON r.idea=c.id AND r.version=c.updated;
         """)
+        users.init(db)
         observability.init(db)
         rebuild_projections(db)
 
@@ -317,6 +320,9 @@ class SQLiteUnitOfWork:
         self.projects = SQLiteProjectRepository(self.db, self._stage)
         return self
 
+    def identify(self, actor, now):
+        return identify(users.SQLiteDirectory(self.db), actor, now)
+
     def visit(self, actor: str, at: float) -> None:
         self.db.execute("""INSERT INTO visits VALUES(?,?,?) ON CONFLICT(account)
                            DO UPDATE SET last=excluded.last""", (actor, at, at))
@@ -391,6 +397,11 @@ class SQLiteQueries:
             db.execute('BEGIN')
             return query(db, *args)
 
+    def check_access(self, actor: str) -> None:
+        user = self._read(lambda db: users.SQLiteDirectory(db).get(StellarAddress(actor)))
+        if user:
+            user.require_active()
+
     def monitor(self, correlation_id=None) -> dict:
         return self._read(observability.snapshot, correlation_id)
 
@@ -409,11 +420,17 @@ class SQLiteNotifications:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
 
-    def issue(self, actor: str) -> dict:
-        return consent.issue(self.db, actor)
+    def _address(self, user_id: uuid.UUID) -> str:
+        address = users.SQLiteDirectory(self.db).resolve(user_id)
+        if address is None:
+            raise Forbidden
+        return address.value
 
-    def revoke(self, actor: str) -> None:
-        consent.revoke(self.db, actor)
+    def issue(self, user_id: uuid.UUID) -> dict:
+        return consent.issue(self.db, self._address(user_id))
+
+    def revoke(self, user_id: uuid.UUID) -> None:
+        consent.revoke(self.db, self._address(user_id))
 
 
 _EVENT_TYPES = {cls.kind: cls for cls in (

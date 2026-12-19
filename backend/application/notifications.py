@@ -1,14 +1,15 @@
 """Notification consent and one-time linking, scoped to the current account."""
 from dataclasses import dataclass
 from typing import Protocol
+from uuid import UUID
 
 from ..domain.exceptions import Forbidden
 from .ports import CommandBus, CommandMessage
 
 
 class Notifications(Protocol):
-    def issue(self, actor: str) -> dict: ...
-    def revoke(self, actor: str) -> None: ...
+    def issue(self, user_id: UUID) -> dict: ...
+    def revoke(self, user_id: UUID) -> None: ...
 
 
 class NotificationSettings(Protocol):
@@ -42,10 +43,10 @@ def status(models: NotificationSettings, actor: str) -> dict:
 @dataclass(frozen=True)
 class NotificationHandlers:
     notifications: Notifications
-    actor: str
+    user_id: UUID
 
     def __post_init__(self):
-        if not self.actor:
+        if not isinstance(self.user_id, UUID):
             raise Forbidden
 
     def register(self, commands: CommandBus) -> None:
@@ -53,7 +54,7 @@ class NotificationHandlers:
         commands.register(RevokeNotifications, self.revoke)
 
     def issue(self, command: IssueNotificationLink) -> dict:
-        return self.notifications.issue(self.actor)
+        return self.notifications.issue(self.user_id)
 
     def revoke(self, command: RevokeNotifications) -> None:
-        self.notifications.revoke(self.actor)
+        self.notifications.revoke(self.user_id)

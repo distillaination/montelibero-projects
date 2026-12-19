@@ -39,37 +39,39 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.set_default_timeout(4000)
     page.goto(url)
     page.wait_for_selector('#new:enabled')
-    def no_prompt():
-        page.wait_for_selector('#new:enabled')
-        assert not page.locator('#notice,#controls,#showNotice,#connect,#notifyStatus').count()
-        assert 'MonteNetBot' not in page.inner_text('body')
-    no_prompt()
+    assert not page.locator('#profile').is_visible()
     page.set_extra_http_headers({'X-Auth-Account':a})
     for known in [False,True]:
         (settings.CONTACT_DIR/'known.json').write_text(json.dumps({a:known}))
         page.reload()
-        no_prompt()
+        page.wait_for_selector('#profile summary')
+        assert not page.locator('#subscription').is_visible()
+    page.click('#profile summary')
+    page.click('#subscription')
+    page.wait_for_selector('#botLink:visible')
+    href=page.locator('#botLink').get_attribute('href')
+    assert href.startswith('https://t.me/MonteNetBot?start=projects_')
+    key=href.split('projects_')[1]
     with closing(sqlite3.connect(settings.DB)) as db:
-        key=consent.issue(db,a)['token']
-        def reply(op,account=a):
-            return consent.respond(db,dict(op=op,accounts=[account],token=key,nick='name_test'))['status']
-        assert reply('yes',b)=='different'
-        assert reply('check')=='ready' and not consent.active(db,a)
-        assert reply('no')=='no' and reply('yes')=='expired'
+        def reply(op,accounts):
+            return consent.respond(db,dict(op=op,accounts=accounts,token=key))['status']
+        assert reply('check',[b])=='different'
+        assert not consent.active(db,a)
+        assert reply('check',[b,a])=='yes' and reply('check',[a])=='expired'
+        assert consent.active(db,a)
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    page.wait_for_selector('text=Подписка включена.')
+    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+    page.click('#subscription')
+    page.wait_for_selector('text=Вы не подписаны.')
+    with closing(sqlite3.connect(settings.DB)) as db:
+        assert not consent.active(db,a)
         key=consent.issue(db,a)['token']
         db.execute('UPDATE notify_links SET expires=0')
         db.commit()
-        assert reply('yes')=='expired'
-        key=consent.issue(db,a)['token']
-        assert reply('yes')=='yes' and reply('yes')=='expired'
-        assert consent.active(db,a)
-    page.goto(url)
-    no_prompt()
-    with closing(sqlite3.connect(settings.DB)) as db:
-        assert consent.active(db,a)
-        consent.revoke(db,a)
-        assert not consent.active(db,a)
-    print('PASS: no Telegram prompt, existing permission preserved, consent API')
+        assert reply('check',[a])=='expired'
+    page.click('#profile summary')
+    print('PASS: private profile, one-step Telegram subscription, mismatch, replay and revoke')
     page.click('#new')
     page.fill('#body','<b>Предложение</b>')
     page.click('text=Опубликовать')
