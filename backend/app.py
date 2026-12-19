@@ -1,19 +1,16 @@
 """Общее дело Монтелиберо. Caddy verifies SEP-10 before passing identity."""
-import consent
-import json, os, re, socketserver, sqlite3, time
-from http.server import BaseHTTPRequestHandler
+from . import consent
+import json, os, re, sqlite3, time
 from pathlib import Path
 from contextlib import closing
 
-BASE = Path(__file__).parent
+BASE = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ.get('PROJECTS_DATA', BASE / 'data'))
 DB = str(DATA / 'list.db')
 SOCK = os.environ.get('PROJECTS_SOCKET', str(DATA / 'http.sock'))
 GRAPH = Path(os.environ.get('PROJECTS_GRAPH', DATA / 'graph.json'))
 ORIGIN = os.environ.get('PROJECTS_ORIGIN', 'http://127.0.0.1:18763')
 ADMIN = os.environ.get('PROJECTS_ADMIN') or None
-ASSETS = {'': ('index.html','text/html'), 'app.js': ('app.js','text/javascript'),
-          'style.css': ('style.css','text/css')}
 
 def init():
     with closing(sqlite3.connect(DB)) as db:
@@ -212,75 +209,3 @@ def dashboard(db):
     result['users']=sorted(users.values(),key=lambda u:max(u['last'] or 0,
         u['actions'][0]['at'] if u['actions'] else 0),reverse=True)
     return result
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self,*args): pass
-    def reply(self,status,data,mime='application/json'):
-        if not isinstance(data,bytes):
-            data=json.dumps(data).encode()
-        self.send_response(status)
-        self.send_header('Content-Type',mime+'; charset=utf-8')
-        self.send_header('Cache-Control','no-store')
-        self.send_header('X-Content-Type-Options','nosniff')
-        self.send_header('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-        self.send_header('Content-Length',str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def handle_app(self):
-        path=self.path.split('?')[0].removeprefix('/dela/')
-        if self.command=='GET' and path in ASSETS:
-            f,m=ASSETS[path]
-            return self.reply(200,(BASE/f).read_bytes(),m)
-        private=path=='admin' or path.startswith('admin/')
-        if private:
-            if not ADMIN or self.headers.get_all('X-Auth-Account')!=[ADMIN]:
-                return self.reply(403,'Доступ к панели закрыт.'.encode(),'text/plain')
-            if path!='admin/data':
-                pages={'admin':('admin.html','text/html'),'admin/':('admin.html','text/html'),
-                       'admin/ui.js':('admin.js','text/javascript'),'admin/ui.css':('admin.css','text/css')}
-                if self.command!='GET' or path not in pages:
-                    return self.reply(404,{})
-                f,m=pages[path]
-                return self.reply(200,(BASE/f).read_bytes(),m)
-        if not private and path not in ('list','account'):
-            return self.reply(404,{})
-        user=self.headers.get('X-Auth-Account','') if private or path=='account' else ''
-        if path=='account' and not re.fullmatch('G[A-Z2-7]{55}',user):
-            return self.reply(401,{})
-        with closing(sqlite3.connect(DB)) as db:
-            if self.command=='POST':
-                if not user or self.headers.get('Origin')!=ORIGIN or self.headers.get_content_type()!='application/json':
-                    return self.reply(403,{})
-                try:
-                    size=int(self.headers.get('Content-Length',0))
-                    if not 0<size<=24000:
-                        raise ValueError
-                    data=json.loads(self.rfile.read(size))
-                    if not private and isinstance(data,dict) and data.get('action')=='notify':
-                        if data.get('op')=='link':
-                            return self.reply(200,consent.issue(db,user))
-                        if data.get('op')=='revoke':
-                            consent.revoke(db,user)
-                        elif data.get('op')!='status':
-                            return self.reply(400,{})
-                        return self.reply(200,dict(allowed=consent.active(db,user),telegramKnown=telegram_known(user)))
-                    status=review(db,data) if private else change(db,user,data)
-                except (ValueError,RecursionError):
-                    return self.reply(400,{})
-                if status!=200:
-                    return self.reply(status,{})
-            if user:
-                visit(db,user)
-            self.reply(200,dashboard(db) if private else listing(db,user))
-    do_GET=do_POST=handle_app
-
-if __name__=='__main__':
-    DATA.mkdir(mode=0o700,parents=True,exist_ok=True)
-    init()
-    if os.environ.get('PROJECTS_BOT_USER'):
-        consent.start(DB)
-    Path(SOCK).unlink(missing_ok=True)
-    with socketserver.UnixStreamServer(SOCK,Handler) as server:
-        os.chmod(SOCK,0o660)
-        server.serve_forever()

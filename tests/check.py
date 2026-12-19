@@ -1,29 +1,31 @@
-import tempfile,threading,app,urllib.request,urllib.error,json
-from http.server import HTTPServer
+import tempfile,threading,urllib.request,urllib.error,json
+import socket, time, uvicorn
+from backend import app
+from backend.server import create_app
 from playwright.sync_api import sync_playwright
 app.ADMIN='G'+'C'*55
 a='G'+'A'*55
 b='G'+'B'*55
-class Test(app.Handler):
-    def handle_app(self):
-        self.path=self.path.replace('/projects/','/dela/',1)
-        if self.headers.get('Test-User'):
-            self.headers['X-Auth-Account']=self.headers['Test-User']
-        super().handle_app()
-    do_GET=do_POST=handle_app
 with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     app.DB=d+'/test.db'
     app.CONTACT_DIR=app.Path(d)
     app.GRAPH=app.Path(d+'/graph')
     app.GRAPH.write_text(json.dumps({'nodes':[dict(id=a,n='Тест')]}))
     app.init()
-    s=HTTPServer(('127.0.0.1',0),Test)
-    app.ORIGIN='http://127.0.0.1:'+str(s.server_port)
-    threading.Thread(target=s.serve_forever,daemon=True).start()
-    url=app.ORIGIN+'/dela/'
+    sock=socket.socket()
+    sock.bind(('127.0.0.1',0))
+    app.ORIGIN='http://127.0.0.1:'+str(sock.getsockname()[1])
+    server=uvicorn.Server(uvicorn.Config(create_app('/projects'),log_level='error',proxy_headers=False))
+    thread=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True)
+    thread.start()
+    for _ in range(500):
+        if server.started:break
+        time.sleep(.01)
+    assert server.started
+    url=app.ORIGIN+'/projects/'
     for user,origin,code in [('',app.ORIGIN,401),(a,'https://other.invalid',403),(a,app.ORIGIN,400)]:
         try:
-            urllib.request.urlopen(urllib.request.Request(url+'account',b'{"action":"create","body":" "}',{'Test-User':user,'Origin':origin,'Content-Type':'application/json'}))
+            urllib.request.urlopen(urllib.request.Request(url+'account',b'{"action":"create","body":" "}',{'X-Auth-Account':user,'Origin':origin,'Content-Type':'application/json'}))
             assert False
         except urllib.error.HTTPError as e: assert e.code==code
     browser=p.chromium.launch()
@@ -36,7 +38,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
         assert not page.locator('#notice,#controls,#showNotice,#connect,#notifyStatus').count()
         assert 'MonteNetBot' not in page.inner_text('body')
     no_prompt()
-    page.set_extra_http_headers({'Test-User':a})
+    page.set_extra_http_headers({'X-Auth-Account':a})
     for known in [False,True]:
         (app.CONTACT_DIR/'known.json').write_text(json.dumps({a:known}))
         page.reload()
@@ -69,7 +71,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     assert page.inner_text('.body')=='<b>Предложение</b>' and 'Тест' in page.inner_text('article .meta')
     assert 'никто' in page.inner_text('footer') and not page.locator('.benefit').count()
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
-    page.set_extra_http_headers({'Test-User':b})
+    page.set_extra_http_headers({'X-Auth-Account':b})
     page.reload()
     page.click('text=Готов участвовать')
     page.wait_for_selector('text=Отозвать участие')
@@ -79,7 +81,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.wait_for_selector('text=Пока никто не записался')
     def deletion(user,code):
         req=urllib.request.Request(url+'account',b'{"action":"delete","id":1}',
-            {'Test-User':user,'Origin':app.ORIGIN,'Content-Type':'application/json'})
+            {'X-Auth-Account':user,'Origin':app.ORIGIN,'Content-Type':'application/json'})
         try:
             urllib.request.urlopen(req)
             assert False
@@ -96,7 +98,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.click('article form button:first-of-type')
     page.wait_for_selector('div.note')
     deletion(a,409)
-    page.set_extra_http_headers({'Test-User':a})
+    page.set_extra_http_headers({'X-Auth-Account':a})
     page.reload()
     page.wait_for_selector('div.note')
     assert page.inner_text('div.note p')=='<b>Уточнение</b>'
@@ -116,10 +118,10 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     assert not page.locator('#adminLink').count()
     for path in ('admin','admin/','admin/data','admin/ui.js','admin/ui.css'):
         for who in ('',a,b):
-            resp=page.request.get(url+path,headers={'Test-User':who})
+            resp=page.request.get(url+path,headers={'X-Auth-Account':who})
             assert resp.status==403,(path,who,resp.status)
-    assert page.request.post(url+'admin/data',headers={'Test-User':a,'Origin':app.ORIGIN},data={'id':1}).status==403
-    page.set_extra_http_headers({'Test-User':app.ADMIN})
+    assert page.request.post(url+'admin/data',headers={'X-Auth-Account':a,'Origin':app.ORIGIN},data={'id':1}).status==403
+    page.set_extra_http_headers({'X-Auth-Account':app.ADMIN})
     page.goto(app.ORIGIN+'/projects/')
     page.click('#adminLink')
     page.wait_for_selector('article')
@@ -135,26 +137,26 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     assert not page.locator('article').count()
     public=page.request.get(url+'list').json()
     assert not public['admin'] and 'reviewed' not in public['ideas'][0]
-    assert page.request.post(url+'account',headers={'Test-User':b,'Origin':app.ORIGIN},data={'action':'note','id':1,'body':'Ещё одно'}).ok
+    assert page.request.post(url+'account',headers={'X-Auth-Account':b,'Origin':app.ORIGIN},data={'action':'note','id':1,'body':'Ещё одно'}).ok
     stale={'id':1,'updated':public['ideas'][0]['updated'],'reviewed':True}
-    assert page.request.post(url+'admin/data',headers={'Test-User':app.ADMIN,'Origin':app.ORIGIN},data=stale).status==409
+    assert page.request.post(url+'admin/data',headers={'X-Auth-Account':app.ADMIN,'Origin':app.ORIGIN},data=stale).status==409
     page.click('#reload')
     page.wait_for_selector('text=Отметить проверенной')
     print('PASS: admin access, anonymous and non-owner denial, private marks, mobile, search, stale updates')
     assert 'users' not in public
-    assert 'users' not in page.request.get(url+'account',headers={'Test-User':a}).json()
+    assert 'users' not in page.request.get(url+'account',headers={'X-Auth-Account':a}).json()
     (app.CONTACT_DIR/'public.json').write_text(json.dumps({a:'public_test'}))
     def person():
-        rows=page.request.get(url+'admin/data',headers={'Test-User':app.ADMIN}).json()['users']
+        rows=page.request.get(url+'admin/data',headers={'X-Auth-Account':app.ADMIN}).json()['users']
         return next(x for x in rows if x['name']=='Тест')
     assert person()['telegram']=='public_test' and person()['dialog'] is None
     (app.CONTACT_DIR/'contacts.json').write_text(json.dumps({
         app.ADMIN:dict(granted='self',nick='self_test',dialog=True),
         b:dict(granted='self',nick='invalid_test',dialog=True)}))
-    users=page.request.get(url+'admin/data',headers={'Test-User':app.ADMIN}).json()['users']
+    users=page.request.get(url+'admin/data',headers={'X-Auth-Account':app.ADMIN}).json()['users']
     assert any(x['self'] and x['telegram']=='self_test' and x['dialog'] for x in users)
     assert all(not x['dialog'] and x['telegram']!='invalid_test' for x in users if not x['self'])
-    assert page.request.post(url+'account',headers={'Test-User':a,'Origin':app.ORIGIN},
+    assert page.request.post(url+'account',headers={'X-Auth-Account':a,'Origin':app.ORIGIN},
             data={'action':'telegram','share':True}).status==400
     page.reload()
     page.click('#usersTab')
@@ -185,6 +187,9 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.wait_for_selector('article')
     print('PASS: restricted users, names, history, responsive table')
     browser.close()
+    server.should_exit=True
+    thread.join(5)
+    assert not thread.is_alive()
     print('PASS: auth, origin, validation, mobile, BSN, optional field, escaping, join, reload, withdraw')
 
 with tempfile.TemporaryDirectory() as d:
@@ -224,7 +229,7 @@ with tempfile.TemporaryDirectory() as d:
     print('PASS: migration, participation, new notes, no-op requests, restart, creation')
 
 import runpy
-sync=runpy.run_path('contacts')
+sync=runpy.run_path('backend/contacts.py')
 assert sync['clean']('https://t.me/Test_01')=='Test_01'
 assert not sync['clean']('https://wrong.test')
 with app.closing(app.sqlite3.connect(':memory:')) as db:
@@ -244,3 +249,29 @@ with app.closing(app.sqlite3.connect(':memory:')) as db:
     assert sync['linked'](db,'A')==dict(nick=None,dialog=True)
     assert sync['linked'](db,'unknown') is None
 print('PASS: contact visibility, handles and bot contact evidence')
+
+# Exercise the internal proxy prefix and the real Unix-socket entry point.
+import os, subprocess, sys
+with tempfile.TemporaryDirectory() as folder:
+    sock_path=folder+'/http.sock'
+    proc=subprocess.Popen([sys.executable,'-m','backend.server'],env={
+        **{k:v for k,v in os.environ.items() if not k.startswith('PROJECTS_')},
+        'PROJECTS_DATA':folder, 'PROJECTS_ADMIN':app.ADMIN,
+    })
+    try:
+        for _ in range(150):
+            if proc.poll() is not None:raise RuntimeError('server exited')
+            if os.path.exists(sock_path):break
+            time.sleep(.1)
+        def request(path,*args):
+            return subprocess.check_output(['curl','-sS','--max-time','5','--unix-socket',
+                sock_path,'http://localhost/dela/'+path,*args])
+        assert json.loads(request('list'))['ideas']==[]
+        assert request('app.js')==app.Path('frontend/app.js').read_bytes()
+        assert request('admin/data','-o','/dev/null','-w','%{http_code}')==b'403'
+        assert request('admin/data','-H','X-Auth-Account: '+app.ADMIN,'-H','X-Auth-Account: '+a,
+                       '-o','/dev/null','-w','%{http_code}')==b'403'
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+print('PASS: production socket, proxy prefix, public assets, duplicate identity rejection')

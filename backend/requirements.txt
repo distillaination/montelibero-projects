@@ -1,0 +1,2 @@
+litestar==2.25.0
+uvicorn==0.58.0

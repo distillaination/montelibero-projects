@@ -19,11 +19,11 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          python3 -m compileall -q app.py consent.py demo.py
-          node --check app.js
-          node --check admin.js
+          python3 -m compileall -q backend tests
+          node --check frontend/app.js
+          node --check frontend/admin.js
       - run: |
           python3 -m venv .venv
-          .venv/bin/pip install playwright==1.62.0
+          .venv/bin/pip install -r backend/requirements.txt playwright==1.62.0
           .venv/bin/python -m playwright install --with-deps chromium
-      - run: .venv/bin/python check
+      - run: .venv/bin/python -m tests.check
