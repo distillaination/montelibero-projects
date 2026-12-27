@@ -290,6 +290,9 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.wait_for_selector('.banner.name')
     assert page.locator('.banner.telegram').count()==0
     print('PASS: personal banner preview, reset, dismissal and mobile layout')
+    for path,code in (('flow.js',200),('missing.js',404)):
+        answer=page.request.get(url+path)
+        assert answer.status==code and answer.headers['cache-control']=='no-store'
     for path in ('resources','tasks'):
         for headers,code in [({},401),({'X-Auth-Account':b},403),({'X-Auth-Account':b,'X-Auth-Role':'level0'},403)]:
             assert page.request.get(url+path,headers=headers).status==code

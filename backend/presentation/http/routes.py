@@ -7,6 +7,7 @@ import secrets
 from litestar import Litestar, Request, Response, get, post
 from litestar.exceptions import HTTPException
 from litestar.concurrency import sync_to_thread
+from litestar.datastructures import MutableScopeHeaders
 
 from ... import bootstrap as app, settings
 from ...domain.value_objects import StellarAddress
@@ -14,7 +15,6 @@ from ...domain.exceptions import Conflict, Forbidden, Invalid, RateLimited, Unav
 
 FRONTEND = settings.BASE / 'frontend'
 HEADERS = {
-    'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 }
@@ -130,7 +130,13 @@ async def create_task(request: Request) -> Response:
     return await sync_to_thread(answer, app.create_task, user, await json_object(request))
 
 
+async def no_store(message, scope) -> None:
+    """Errors included: a proxy that keeps a 404 hides a file added by the next release."""
+    if message['type'] == 'http.response.start':
+        MutableScopeHeaders.from_message(message)['Cache-Control'] = 'no-store'
+
+
 def create_app(prefix: str = '/dela') -> Litestar:
     return Litestar(path=prefix, route_handlers=[asset, listing, read_account, write_account,
                                                 resources, tasks, create_task],
-                    openapi_config=None, request_max_body_size=24000)
+                    openapi_config=None, request_max_body_size=24000, before_send=[no_store])
