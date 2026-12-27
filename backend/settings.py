@@ -11,3 +11,6 @@ ADMIN = os.environ.get('PROJECTS_ADMIN') or None
 
 CONTACT_DIR=Path(os.environ.get('PROJECTS_CONTACTS', DATA / 'contacts'))
 BOT_ENABLED = bool(os.environ.get('PROJECTS_BOT_USER'))
+BALANCES = Path(os.environ['PROJECTS_BALANCES']) if os.environ.get('PROJECTS_BALANCES') else None
+GTM_SOCKET = os.environ.get('PROJECTS_GTM_SOCKET') or None
+GTM_TOKEN = Path(os.environ.get('PROJECTS_GTM_TOKEN', DATA / 'gtm.token'))

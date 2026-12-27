@@ -10,8 +10,8 @@ from .moderation import AdminDashboard, ReviewProject, Reviews
 from .notifications import (IssueNotificationLink, NotificationCommand, NotificationHandlers, Notifications,
                             NotificationStatus, RevokeNotifications)
 from .ports import CommandBus
-from .projects import (AddProposal, CreateProject, DeleteProject, JoinProject, LeaveProject,
-                       ListProjects, ProjectCommand)
+from .projects import (AddProposal, AttachTask, ChangePhase, CreateProject, DeleteProject, DetachTask,
+                       JoinProject, LeaveProject, LinkSource, ListProjects, ProjectCommand, UnlinkSource)
 
 
 class UnitOfWork(projects.UnitOfWork, Protocol):
@@ -54,8 +54,8 @@ class Handlers:
 
     def bus(self) -> CommandBus:
         commands = CommandBus()
-        projects.ProjectHandlers(self.uow, self.user, self.now).register(commands)
         actor = self.user.address.value
+        projects.ProjectHandlers(self.uow, self.user, self.now, actor == self.admin).register(commands)
         moderation.ModerationHandlers(self.reviews, actor, self.admin).register(commands)
         return commands
 

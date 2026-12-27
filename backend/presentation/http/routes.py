@@ -1,4 +1,4 @@
-"""Litestar HTTP routes. Only the trusted proxy may set X-Auth-Account."""
+"""Litestar HTTP routes. Only the trusted proxy may set X-Auth-Account and X-Auth-Role."""
 import hashlib
 import json
 import re
@@ -10,7 +10,7 @@ from litestar.concurrency import sync_to_thread
 
 from ... import bootstrap as app, settings
 from ...domain.value_objects import StellarAddress
-from ...domain.exceptions import Conflict, Forbidden, Invalid, RateLimited
+from ...domain.exceptions import Conflict, Forbidden, Invalid, RateLimited, Unavailable
 
 FRONTEND = settings.BASE / 'frontend'
 HEADERS = {
@@ -20,6 +20,7 @@ HEADERS = {
 }
 ASSETS = {
     '': ('index.html', 'text/html'),
+    'flow.js': ('flow.js', 'text/javascript'),
     'app.js': ('app.js', 'text/javascript'),
     'style.css': ('style.css', 'text/css'),
     'profile': ('profile.html', 'text/html'),
@@ -39,6 +40,14 @@ def identity(request: Request, private: bool) -> str:
         return StellarAddress(values[0]).value
     except Invalid as exc:
         raise HTTPException(status_code=401) from exc
+
+
+def member(request: Request) -> str:
+    """Balances and tasks are open from level 1. The proxy decides who has it."""
+    user = identity(request, False)
+    if request.headers.getall('x-auth-role', []) not in (['level1'], ['center'], ['operator']):
+        raise HTTPException(status_code=403)
+    return user
 
 
 @get(['/' + key for key in ASSETS])
@@ -65,14 +74,26 @@ def listing(request: Request) -> Response:
     return response
 
 
-ERRORS = {Invalid: 400, Forbidden: 403, Conflict: 409, RateLimited: 429}
+ERRORS = {Invalid: 400, Forbidden: 403, Conflict: 409, RateLimited: 429, Unavailable: 503}
 
 
-def account_response(user: str, private: bool, payload: dict | None = None) -> Response:
+def answer(call, *args) -> Response:
     try:
-        return Response(app.account(user, private, payload), headers=HEADERS)
+        return Response(call(*args), headers=HEADERS)
     except tuple(ERRORS) as exc:
         raise HTTPException(status_code=ERRORS[type(exc)]) from exc
+
+
+async def json_object(request: Request) -> dict:
+    if request.headers.getall('origin', []) != [settings.ORIGIN] or request.content_type[0] != 'application/json':
+        raise HTTPException(status_code=403)
+    try:
+        payload = json.loads(await request.body())
+        if not isinstance(payload, dict):
+            raise ValueError
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=400) from exc
+    return payload
 
 
 @get(['/account', '/admin/data'])
@@ -82,29 +103,34 @@ async def read_account(request: Request) -> Response:
     if request.query_params.get('monitor') == '1':
         if not private:
             raise HTTPException(status_code=403)
-        try:
-            result = await sync_to_thread(app.monitor, user, request.query_params.get('correlation_id'))
-            return Response(result, headers=HEADERS)
-        except (Invalid, Forbidden) as exc:
-            raise HTTPException(status_code=ERRORS[type(exc)]) from exc
-    return await sync_to_thread(account_response, user, private)
+        return await sync_to_thread(answer, app.monitor, user, request.query_params.get('correlation_id'))
+    return await sync_to_thread(answer, app.account, user, private, None)
 
 
 @post(['/account', '/admin/data'], status_code=200)
 async def write_account(request: Request) -> Response:
     private = request.url.path.rstrip('/').endswith('/admin/data')
     user = identity(request, private)
-    if request.headers.getall('origin', []) != [settings.ORIGIN] or request.content_type[0] != 'application/json':
-        raise HTTPException(status_code=403)
-    try:
-        payload = json.loads(await request.body())
-        if not isinstance(payload, dict):
-            raise ValueError
-    except (ValueError, RecursionError) as exc:
-        raise HTTPException(status_code=400) from exc
-    return await sync_to_thread(account_response, user, private, payload)
+    return await sync_to_thread(answer, app.account, user, private, await json_object(request))
+
+
+@get('/resources')
+async def resources(request: Request) -> Response:
+    return await sync_to_thread(answer, app.resources, member(request))
+
+
+@get('/tasks')
+async def tasks(request: Request) -> Response:
+    return await sync_to_thread(answer, app.tasks, member(request))
+
+
+@post('/tasks', status_code=200)
+async def create_task(request: Request) -> Response:
+    user = member(request)
+    return await sync_to_thread(answer, app.create_task, user, await json_object(request))
 
 
 def create_app(prefix: str = '/dela') -> Litestar:
-    return Litestar(path=prefix, route_handlers=[asset, listing, read_account, write_account],
+    return Litestar(path=prefix, route_handlers=[asset, listing, read_account, write_account,
+                                                resources, tasks, create_task],
                     openapi_config=None, request_max_body_size=24000)

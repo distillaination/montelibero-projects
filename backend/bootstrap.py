@@ -8,10 +8,10 @@ from . import settings
 from .application.ports import EventBus
 from .domain.events import ProjectEvent
 from .contracts import IntegrationEvent
-from .domain.exceptions import Invalid, Forbidden
-from .domain.value_objects import ProjectDescription, ProjectId
-from .application import use_cases as application
-from .infrastructure.integrations import consent
+from .domain.exceptions import Conflict, Forbidden, Invalid
+from .domain.value_objects import Phase, ProjectDescription, ProjectId, TaskId
+from .application import flow, use_cases as application
+from .infrastructure.integrations import balances, consent, gtm
 from .infrastructure.persistence import sqlite_store, banners
 
 
@@ -63,6 +63,30 @@ def public_list() -> dict:
     return queries.execute(application.ListProjects())
 
 
+def resources(actor: str) -> dict:
+    queries = sqlite_store.SQLiteQueries()
+    queries.check_access(actor)
+    return flow.resources(queries.path(), balances.load())
+
+
+def tasks(actor: str) -> dict:
+    queries = sqlite_store.SQLiteQueries()
+    queries.check_access(actor)
+    numbers = {task for card in queries.path().cards.values() for task in card.tasks}
+    return dict(canCreate=bool(settings.GTM_SOCKET), statuses=gtm.statuses(sorted(numbers)))
+
+
+def create_task(actor: str, payload: dict) -> dict:
+    """Create a task from the card and attach it. The remote call stays outside the transaction."""
+    sqlite_store.SQLiteQueries().check_access(actor)
+    key = ProjectId(payload.get('id')).value
+    card = next((item for item in public_list()['ideas'] if item['id'] == key), None)
+    if card is None or card['tasks'] or card['version'] != payload.get('version'):
+        raise Conflict
+    task = gtm.create(key, card['body'], card['benefit'] or '', actor)
+    return account(actor, False, dict(action='attach', id=key, task=task))
+
+
 def parse_command(payload: dict | None, private: bool = False) -> application.Command | application.NotificationStatus | None:
     """Translate the existing wire format. Identity and time never come from JSON."""
     if payload is None:
@@ -75,13 +99,27 @@ def parse_command(payload: dict | None, private: bool = False) -> application.Co
                                          payload.get('reviewed'), expected_version=version)
     match payload:
         case {'action': 'create'}:
-            return application.CreateProject(ProjectDescription(payload.get('body'), payload.get('benefit', '')))
+            source, target = (key if key is None else ProjectId(key)
+                              for key in (payload.get('source'), payload.get('target')))
+            return application.CreateProject(
+                ProjectDescription(payload.get('body'), payload.get('benefit', '')),
+                phase=Phase(payload.get('phase', Phase().value)), source=source, target=target)
         case {'action': 'participate', 'join': True, 'id': key}:
             return application.JoinProject(ProjectId(key), expected_version=version)
         case {'action': 'participate', 'join': False, 'id': key}:
             return application.LeaveProject(ProjectId(key), expected_version=version)
         case {'action': 'note', 'id': key, 'body': body}:
             return application.AddProposal(ProjectId(key), body, expected_version=version)
+        case {'action': 'phase', 'id': key, 'phase': phase}:
+            return application.ChangePhase(ProjectId(key), Phase(phase), expected_version=version)
+        case {'action': 'link', 'id': key, 'source': source}:
+            return application.LinkSource(ProjectId(key), ProjectId(source), expected_version=version)
+        case {'action': 'unlink', 'id': key, 'source': source}:
+            return application.UnlinkSource(ProjectId(key), ProjectId(source), expected_version=version)
+        case {'action': 'attach', 'id': key, 'task': task}:
+            return application.AttachTask(ProjectId(key), TaskId(task), expected_version=version)
+        case {'action': 'detach', 'id': key, 'task': task}:
+            return application.DetachTask(ProjectId(key), TaskId(task), expected_version=version)
         case {'action': 'delete', 'id': key}:
             return application.DeleteProject(ProjectId(key), expected_version=version)
         case {'action': 'notify', 'op': 'link'}:
@@ -120,6 +158,8 @@ def account(actor: str, private: bool, command: dict | None) -> dict:
                     (not private and command.get('action') in ('dismissBanner', 'bannerActivity'))):
         return banner_request(actor, private, command)
     request = parse_command(command, private)
+    if isinstance(request, application.AttachTask) and not gtm.exists(request.task.value):
+        raise Invalid
     with closing(sqlite3.connect(settings.DB)) as db, db:
         result = application.account(
             sqlite_store.SQLiteUnitOfWork(db, bus), sqlite_store.SQLiteReviews(db),

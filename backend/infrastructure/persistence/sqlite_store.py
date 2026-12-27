@@ -9,22 +9,26 @@ import time
 from contextlib import closing
 
 from ... import settings, observability
+from ...application.flow import Card, Path as ProjectPath
 from ...application.users import identify
 from . import users, banners
 from ...application.ports import EventBus, EventHandler
 from ...application.integration import PREFIX, IntegrationHandler
 from ...contracts import IntegrationEvent
 from ..integrations import consent
-from ...domain.entities import Participation, Project, Proposal, User, require_deletable
-from ...domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
-                              ProjectDeleted, ProjectEvent, ProposalAdded, message_scope)
+from ...domain.entities import (Link, Participation, Project, Proposal, User, may_change,
+                                require_deletable)
+from ...domain.events import (ParticipantJoined, ParticipantLeft, PhaseChanged, ProjectCreated,
+                              ProjectDeleted, ProjectEvent, ProposalAdded, SourceLinked,
+                              SourceUnlinked, TaskAttached, TaskDetached, message_scope)
 from ...domain.exceptions import Conflict, Forbidden
-from ...domain.value_objects import ProjectDescription, ProjectId, StellarAddress
+from ...domain.value_objects import (Phase, ProjectDescription, ProjectId, StellarAddress,
+                                     TaskId)
 
 
-def can_delete(owner, actor, notes, people):
+def can_delete(owner, actor, notes, people, linked):
     try:
-        require_deletable(owner, actor, notes, any(person != owner for person in people))
+        require_deletable(owner, actor, notes, any(person != owner for person in people), linked)
     except (Forbidden, Conflict):
         return False
     return True
@@ -74,7 +78,20 @@ def init():
         INSERT OR IGNORE INTO activity(idea,updated)
             SELECT i.id, max(i.created, coalesce(max(n.created),0))
             FROM ideas i LEFT JOIN notes n ON n.idea=i.id GROUP BY i.id;
+        CREATE TABLE IF NOT EXISTS phases(idea INTEGER PRIMARY KEY, phase TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS links(target INTEGER NOT NULL, source INTEGER NOT NULL,
+            added_by TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(target,source)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS links_by_source ON links(source);
+        CREATE TABLE IF NOT EXISTS tasks(idea INTEGER NOT NULL, task INTEGER NOT NULL,
+            added_by TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(idea,task)) WITHOUT ROWID;
+        -- A release without these tables may have deleted cards.
+        DELETE FROM phases WHERE idea NOT IN (SELECT id FROM ideas);
+        DELETE FROM tasks WHERE idea NOT IN (SELECT id FROM ideas);
+        DELETE FROM links WHERE target NOT IN (SELECT id FROM ideas)
+            OR source NOT IN (SELECT id FROM ideas);
         """)
+        with db:
+            db.execute('INSERT OR IGNORE INTO phases SELECT id,? FROM ideas', (Phase().value,))
 
         db.executescript("""
         CREATE TABLE IF NOT EXISTS project_cards(
@@ -165,19 +182,43 @@ def display_names():
         return names.get(a) or a[:5]+'…'+a[-4:]
     return name
 
+def project_path(db) -> ProjectPath:
+    added = {'links': {}, 'tasks': {}}
+    for table, query in (('links', 'SELECT target,source,added_by FROM links ORDER BY at,source'),
+                         ('tasks', 'SELECT idea,task,added_by FROM tasks ORDER BY at,task')):
+        for key, value, account in db.execute(query):
+            added[table].setdefault(key, {})[value] = account
+    return ProjectPath({
+        key: Card(phase, tuple(json.loads(members)), added['links'].get(key, {}),
+                  added['tasks'].get(key, {}))
+        for key, phase, members in db.execute(
+            'SELECT c.id,p.phase,c.members_json FROM project_cards c JOIN phases p ON p.idea=c.id')})
+
+
 def listing(db, user):
     name = display_names()
+    path = project_path(db)
+    owners = dict(db.execute('SELECT id,author FROM project_cards'))
+    admin = user == settings.ADMIN
     cards = []
     for key, author, body, benefit, created, updated, version, members_json, notes_json in db.execute(
             'SELECT * FROM project_cards ORDER BY updated DESC,id DESC'):
         members = json.loads(members_json)
         notes = [dict(author=name(a), body=b, created=t) for a, b, t in json.loads(notes_json)]
+        card, chain = path.cards[key], path.chain(key)
         cards.append(dict(id=key, author=name(author), body=body, benefit=benefit, created=created,
                           updated=updated, version=version, notes=notes,
-                          canDelete=can_delete(author, user, bool(notes), members),
-                          people=list(map(name, members)), joined=user in members))
+                          canDelete=can_delete(author, user, bool(notes), members,
+                                               bool(path.later(key) or card.tasks)),
+                          people=list(map(name, members)), joined=user in members,
+                          phase=card.phase, canMove=may_change(user, admin, author),
+                          sources=[dict(id=k, canRemove=may_change(user, admin, a, author, owners[k]))
+                                   for k, a in card.sources.items()],
+                          tasks=[dict(id=k, canRemove=may_change(user, admin, a, author))
+                                 for k, a in card.tasks.items()],
+                          chain=sorted(chain), waiting=path.waiting(key)))
     return dict(telegramKnown=telegram_known(user), notifyAllowed=consent.active(db, user),
-                admin=user == settings.ADMIN, me=name(user) if user else None, ideas=cards)
+                admin=admin, me=name(user) if user else None, ideas=cards)
 
 
 def snapshot(filename,lifetime):
@@ -242,8 +283,9 @@ class SQLiteProjectRepository:
             project = self._loaded[key]
             return None if project.deleted else project
         args = (key.value,)
-        row = self.db.execute("""SELECT i.author,i.body,i.benefit,i.created,v.version
-            FROM ideas i JOIN project_versions v ON v.idea=i.id WHERE i.id=?""", args).fetchone()
+        row = self.db.execute("""SELECT i.author,i.body,i.benefit,i.created,v.version,p.phase
+            FROM ideas i JOIN project_versions v ON v.idea=i.id JOIN phases p ON p.idea=i.id
+            WHERE i.id=?""", args).fetchone()
         if row is None:
             return None
         members = self.db.execute('SELECT person FROM people WHERE idea=? ORDER BY rowid', args)
@@ -251,9 +293,29 @@ class SQLiteProjectRepository:
         project = Project(key, User(StellarAddress(row[0])), ProjectDescription(row[1], row[2]), row[3],
                           (Participation(User(StellarAddress(a))) for a, in members),
                           ((Proposal(User(StellarAddress(a)), body), at) for a, body, at in notes),
-                          version=row[4])
+                          version=row[4], phase=Phase(row[5]), sources=self._sources(key),
+                          derived=self._derived(key), tasks=self._tasks(key))
         self._remember(project)
         return project
+
+    def _sources(self, key: ProjectId):
+        return [(ProjectId(k), Link(Phase(phase), User(StellarAddress(a))))
+                for k, phase, a in self.db.execute("""
+                    SELECT l.source,p.phase,l.added_by FROM links l JOIN phases p ON p.idea=l.source
+                    WHERE l.target=? ORDER BY l.at,l.source""", (key.value,))]
+
+    def _derived(self, key: ProjectId):
+        return [(ProjectId(k), Phase(phase)) for k, phase in self.db.execute("""
+            SELECT l.target,p.phase FROM links l JOIN phases p ON p.idea=l.target
+            WHERE l.source=?""", (key.value,))]
+
+    def _tasks(self, key: ProjectId):
+        return [(TaskId(k), User(StellarAddress(a))) for k, a in self.db.execute(
+            'SELECT task,added_by FROM tasks WHERE idea=? ORDER BY at,task', (key.value,))]
+
+    def find(self, author: str, body: str) -> Project | None:
+        row = self.db.execute('SELECT id FROM ideas WHERE author=? AND body=?', (author, body)).fetchone()
+        return self.get(ProjectId(row[0])) if row else None
 
     def _remember(self, project: Project, revision: int | None = None):
         self._loaded[project.id] = project
@@ -268,6 +330,9 @@ class SQLiteProjectRepository:
                        coalesce((SELECT max(id) FROM retired),0))+1""").fetchone()[0])
 
     def recent(self, actor: str, kind: str, since: float) -> int:
+        if kind == 'change':
+            return self.db.execute("""SELECT count(*) FROM events WHERE account=? AND at>?
+                AND action IN ('phase','link','unlink','attach','detach')""", (actor, since)).fetchone()[0]
         table = {'create': 'ideas', 'note': 'notes'}[kind]
         return self.db.execute(f'SELECT count(*) FROM {table} WHERE author=? AND created>?',
                                (actor, since)).fetchone()[0]
@@ -301,8 +366,9 @@ class SQLiteProjectRepository:
                 raise Conflict
         if project.deleted:
             self.db.execute('INSERT INTO retired VALUES(?)', (key,))
-            for table in ('people', 'project_versions', 'activity'):
+            for table in ('people', 'project_versions', 'activity', 'phases', 'tasks'):
                 self.db.execute(f'DELETE FROM {table} WHERE idea=?', (key,))
+            self.db.execute('DELETE FROM links WHERE target=?', (key,))
             self.db.execute('DELETE FROM ideas WHERE id=?', (key,))
         else:
             current = project.participants
@@ -320,10 +386,26 @@ class SQLiteProjectRepository:
             self.db.executemany('INSERT INTO notes VALUES(?,?,?,?)',
                                 [(key, n.author.address.value, n.body, int(at))
                                  for n, at in project.proposals[note_count:]])
+            self.db.execute('INSERT OR REPLACE INTO phases VALUES(?,?)', (key, project.phase.value))
+            for event in changes:
+                self._save_connection(key, event)
             self.db.execute('INSERT OR REPLACE INTO activity(idea,updated) VALUES(?,?)',
                             (key, changes[-1].at))
         self.stage(project, changes, expected + 1)
         self._remember(project, expected + 1)
+
+    def _save_connection(self, key: int, event: ProjectEvent) -> None:
+        match event:
+            case SourceLinked():
+                self.db.execute('INSERT INTO links VALUES(?,?,?,?)',
+                                (key, event.source, event.actor.value, event.at))
+            case SourceUnlinked():
+                self.db.execute('DELETE FROM links WHERE target=? AND source=?', (key, event.source))
+            case TaskAttached():
+                self.db.execute('INSERT INTO tasks VALUES(?,?,?,?)',
+                                (key, event.task, event.actor.value, event.at))
+            case TaskDetached():
+                self.db.execute('DELETE FROM tasks WHERE idea=? AND task=?', (key, event.task))
 
 
 class SQLiteUnitOfWork:
@@ -434,6 +516,9 @@ class SQLiteQueries:
     def listing(self, actor: str) -> dict:
         return self._read(listing, actor)
 
+    def path(self) -> ProjectPath:
+        return self._read(project_path)
+
     def dashboard(self) -> dict:
         return self._read(dashboard)
 
@@ -460,7 +545,8 @@ class SQLiteNotifications:
 
 
 _EVENT_TYPES = {cls.kind: cls for cls in (
-    ProjectCreated, ParticipantJoined, ParticipantLeft, ProposalAdded, ProjectDeleted)}
+    ProjectCreated, ParticipantJoined, ParticipantLeft, ProposalAdded, PhaseChanged, SourceLinked,
+    SourceUnlinked, TaskAttached, TaskDetached, ProjectDeleted)}
 _log = logging.getLogger('uvicorn.error')
 
 

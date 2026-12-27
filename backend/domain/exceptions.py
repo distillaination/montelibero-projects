@@ -13,3 +13,7 @@ class Conflict(Exception):
 
 class RateLimited(Exception):
     """Too many submissions of the same kind."""
+
+
+class Unavailable(Exception):
+    """An external service needed for this change did not answer."""

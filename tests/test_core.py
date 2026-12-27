@@ -1,14 +1,17 @@
 """Run without third-party packages, HTTP or persistent data."""
+from contextlib import closing
 import json
+from pathlib import Path as FilePath
 from uuid import UUID
 import sqlite3
 import tempfile
 from unittest.mock import patch
-from backend import settings
+from backend import bootstrap, settings
 from backend.contracts import IntegrationEvent, Topic, UnsupportedContractVersion
 from backend.application.integration import translate
 from backend.application.ports import EventBus
 from backend.domain.events import ProjectEvent
+from backend.infrastructure.integrations import balances
 from backend.infrastructure.persistence import sqlite_store as store
 import unittest
 from unittest.mock import create_autospec
@@ -23,13 +26,15 @@ from backend.application.moderation import Reviews
 from backend.application.notifications import Notifications
 from backend.application.use_cases import ReadModels
 from backend.domain.entities import Project, Proposal, User
-from backend.domain.events import (ParticipantJoined, ParticipantLeft, ProjectCreated,
-                                   ProjectDeleted, ProposalAdded)
-from backend.domain.exceptions import Conflict, Forbidden, Invalid, RateLimited
+from backend.domain.events import (ParticipantJoined, ParticipantLeft, PhaseChanged, ProjectCreated,
+                                   ProjectDeleted, ProposalAdded, SourceLinked, SourceUnlinked,
+                                   TaskAttached, TaskDetached)
+from backend.domain.exceptions import Conflict, Forbidden, Invalid, RateLimited, Unavailable
 from backend.domain.value_objects import ProjectId, StellarAddress, ProjectDescription
 
 ALICE = 'G' + 'A' * 55
 BOB = 'G' + 'B' * 55
+CAROL = 'G' + 'C' * 55
 
 
 class ProjectTests(unittest.TestCase):
@@ -44,6 +49,7 @@ class ProjectTests(unittest.TestCase):
         self.cards.get.return_value = self.project
         self.cards.next_id.return_value = self.key
         self.cards.recent.return_value = 0
+        self.cards.find.return_value = None
 
     def dispatch(self, payload, now):
         uow = create_autospec(UnitOfWork, instance=True)
@@ -820,6 +826,7 @@ class CommandTests(unittest.TestCase):
         self.uow.__enter__.return_value = self.uow
         self.uow.projects = create_autospec(ProjectRepository, instance=True)
         self.uow.projects.recent.return_value = 0
+        self.uow.projects.find.return_value = None
         self.uow.projects.next_id.return_value = ProjectId(1)
         self.reviews = create_autospec(Reviews, instance=True)
         self.notifications = create_autospec(Notifications, instance=True)
@@ -1105,3 +1112,201 @@ class BannerTests(unittest.TestCase):
         self.assertEqual(self.request(7, BOB)['items'], [dict(kind='telegram', test=False)])
         self.request(8, private=True, action='previewBanners', modes=dict.fromkeys(values, 'auto'))
         self.assertEqual(self.request(1808)['items'], [dict(kind='telegram', test=False)])
+
+
+class PathTests(unittest.TestCase):
+    """Problems, solutions, projects and programs with their tasks and balances."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        folder = FilePath(folder.name)
+        for target, value in ((settings, dict(DATA=folder, DB=str(folder / 'list.db'), ADMIN=CAROL,
+                                              BALANCES=folder / 'balances.json', GTM_SOCKET=None)),
+                              (balances, dict(_last=None))):
+            patcher = patch.multiple(target, **value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        store.init()
+        self.now = 1000
+
+    def act(self, actor, action, **fields):
+        self.now += 10
+        with patch.object(bootstrap.time, 'time', return_value=self.now):
+            result = bootstrap.account(actor, False, dict(fields, action=action))
+        return {card['id']: card for card in result['ideas']}
+
+    def create(self, actor, body, **fields):
+        return max(self.act(actor, 'create', body=body, **fields))
+
+    def build(self):
+        problem = self.create(ALICE, 'problem', phase='problem')
+        solution = self.create(BOB, 'solution', source=problem)
+        project = self.create(BOB, 'project', phase='project', source=solution)
+        program = self.create(ALICE, 'program', phase='program', source=project)
+        return problem, solution, project, program
+
+    def test_path_grows_step_by_step(self):
+        problem, solution, project, program = self.build()
+        other = self.create(ALICE, 'other solution', source=problem)
+        cards = self.act(ALICE, 'participate', id=other, join=True)
+        self.assertEqual([cards[k]['phase'] for k in (problem, solution, project, program)],
+                         ['problem', 'solution', 'project', 'program'])
+        self.assertEqual(cards[problem]['chain'], [problem, solution, project, program, other])
+        self.assertEqual(cards[project]['chain'], [problem, solution, project, program])
+        self.assertEqual(cards[other]['chain'], [problem, other])
+        self.assertEqual({k for k, card in cards.items() if card['waiting']}, {project, other})
+        cards = self.act(ALICE, 'attach', id=project, task=7)
+        self.assertFalse(cards[project]['waiting'])
+        self.assertEqual(cards[project]['tasks'], [dict(id=7, canRemove=True)])
+
+    def test_a_card_moves_to_the_next_step_in_place(self):
+        problem = self.create(ALICE, 'problem', phase='problem')
+        solution = self.create(BOB, 'solution', source=problem)
+        self.act(ALICE, 'participate', id=solution, join=True)
+        for actor in (ALICE, ''):
+            with self.assertRaises(Forbidden):
+                self.act(actor, 'phase', id=solution, phase='project')
+        card = self.act(BOB, 'phase', id=solution, phase='project')[solution]
+        self.assertEqual((card['phase'], len(card['people']), [s['id'] for s in card['sources']]),
+                         ('project', 1, [problem]))
+        self.assertEqual(self.act(CAROL, 'phase', id=solution, phase='solution')[solution]['phase'], 'solution')
+        for key, phase in ((solution, 'problem'), (problem, 'solution')):
+            with self.subTest(phase=phase), self.assertRaises(Conflict):
+                self.act(CAROL, 'phase', id=key, phase=phase)
+        for phase in ('idea', None, 2, ['project']):
+            with self.subTest(phase=phase), self.assertRaises(Invalid):
+                self.act(BOB, 'phase', id=solution, phase=phase)
+
+    def test_links_follow_the_order_of_steps(self):
+        problem = self.create(ALICE, 'problem', phase='problem')
+        solution, same = self.create(BOB, 'solution'), self.create(BOB, 'same')
+        for key, source in ((problem, solution), (solution, same), (solution, solution), (solution, 99)):
+            with self.subTest(key=key, source=source), self.assertRaises(Conflict):
+                self.act(ALICE, 'link', id=key, source=source)
+        card = self.act(CAROL, 'link', id=solution, source=problem)[solution]
+        self.assertEqual(card['sources'], [dict(id=problem, canRemove=True)])
+        version = card['version']
+        self.assertEqual(self.act(ALICE, 'link', id=solution, source=problem)[solution]['version'], version)
+        with self.assertRaises(Conflict):
+            self.act(ALICE, 'unlink', id=solution, source=problem, version=version - 1)
+        self.assertEqual(self.act(ALICE, 'unlink', id=solution, source=problem)[solution]['sources'], [])
+
+    def test_links_and_tasks_are_removed_by_those_responsible(self):
+        mine, theirs = self.create(ALICE, 'problem', phase='problem'), self.create(ALICE, 'solution')
+        self.act(ALICE, 'link', id=theirs, source=mine)
+        self.act(CAROL, 'attach', id=theirs, task=5)
+        card = self.act(BOB, 'participate', id=theirs, join=False)[theirs]
+        self.assertFalse(card['canMove'] or card['sources'][0]['canRemove'] or card['tasks'][0]['canRemove'])
+        for action, fields in (('unlink', dict(source=mine)), ('detach', dict(task=5))):
+            with self.subTest(action=action), self.assertRaises(Forbidden):
+                self.act(BOB, action, id=theirs, **fields)
+            self.act(ALICE, action, id=theirs, **fields)
+
+    def test_new_cards_with_links_are_atomic_and_repeatable(self):
+        solution = self.create(BOB, 'solution')
+        cards = self.act(ALICE, 'create', body='problem', phase='problem', target=solution)
+        self.assertEqual(cards[solution]['chain'], [solution, 2])
+        self.assertEqual(self.act(ALICE, 'create', body='problem', phase='problem', target=solution)[solution],
+                         cards[solution])
+        for fields in (dict(body='problem'), dict(body='problem', phase='program'),
+                       dict(body='new', phase='program', target=solution),
+                       dict(body='new', source=solution), dict(body='new', source=99)):
+            with self.subTest(fields=fields), self.assertRaises(Conflict):
+                self.act(ALICE, 'create', **fields)
+        self.assertEqual(sorted(card['body'] for card in bootstrap.public_list()['ideas']), ['problem', 'solution'])
+
+    def test_deletion_keeps_the_path_and_tasks(self):
+        problem, solution, project, program = self.build()
+        for actor, key in ((ALICE, problem), (BOB, solution), (BOB, project)):
+            with self.subTest(key=key), self.assertRaises(Conflict):
+                self.act(actor, 'delete', id=key)
+        self.act(BOB, 'attach', id=program, task=5)
+        with self.assertRaises(Conflict):
+            self.act(ALICE, 'delete', id=program)
+        self.assertTrue(self.act(ALICE, 'detach', id=program, task=5)[program]['canDelete'])
+        cards = self.act(ALICE, 'delete', id=program)
+        self.assertTrue(cards[project]['canDelete'] is False and program not in cards)
+        with closing(sqlite3.connect(settings.DB)) as db:
+            for table, count in (('links', 2), ('phases', 3), ('tasks', 0)):
+                self.assertEqual(db.execute(f'SELECT count(*) FROM {table}').fetchone()[0], count)
+
+    def test_changes_share_one_limit_and_reach_subscribers(self):
+        key = self.create(ALICE, 'solution')
+        with patch.object(self, 'now', 5000), patch.object(bootstrap.time, 'time', return_value=5000):
+            for task in range(1, 21):
+                bootstrap.account(ALICE, False, dict(action='attach', id=key, task=task))
+            with self.assertRaises(RateLimited):
+                bootstrap.account(ALICE, False, dict(action='attach', id=key, task=21))
+        events = (PhaseChanged(ProjectId(1), StellarAddress(ALICE), 1, 'project'),
+                  SourceLinked(ProjectId(1), StellarAddress(ALICE), 1, 2),
+                  SourceUnlinked(ProjectId(1), StellarAddress(ALICE), 1, 2),
+                  TaskAttached(ProjectId(1), StellarAddress(ALICE), 1, 3),
+                  TaskDetached(ProjectId(1), StellarAddress(ALICE), 1, 3))
+        for event in events:
+            restored = store.decode_event(event.kind, store.encode_event(event))
+            self.assertEqual((restored, restored.event_id), (event, event.event_id))
+
+    def test_cards_left_by_a_release_without_steps(self):
+        problem, solution, *_ = self.build()
+        with closing(sqlite3.connect(settings.DB)) as db, db:
+            db.execute('DELETE FROM phases')
+            for table, column in (('ideas', 'id'), ('project_versions', 'idea'), ('activity', 'idea')):
+                db.execute(f'DELETE FROM {table} WHERE {column}=?', (problem,))
+        store.init()
+        cards = {card['id']: card for card in bootstrap.public_list()['ideas']}
+        self.assertEqual((cards[solution]['phase'], cards[solution]['sources']), ('solution', []))
+
+    def test_balances_count_each_account_once(self):
+        problem, solution, project, program = self.build()
+        for actor, key in ((ALICE, problem), (ALICE, solution), (BOB, solution), (CAROL, solution)):
+            self.act(actor, 'participate', id=key, join=True)
+        totals = bootstrap.resources(BOB)
+        self.assertEqual((totals['at'], totals['all']), (None, dict(people=3, labr=None, mtlrect=None)))
+        settings.BALANCES.write_text(json.dumps(dict(
+            at=900, holdings={ALICE: [10**7, 25 * 10**6], BOB: [2 * 10**7, 0]})))
+        for step in ('fresh', 'file is gone'):
+            with self.subTest(step=step):
+                totals = bootstrap.resources(BOB)
+                self.assertEqual(totals['at'], 900)
+                self.assertEqual(totals['all'], dict(people=3, labr=3, mtlrect=2.5))
+                self.assertEqual(totals['cards'][problem], dict(people=1, labr=1, mtlrect=2.5))
+                self.assertEqual(totals['chains'][program], totals['all'])
+                self.assertEqual(totals['phases']['project'], dict(people=0, labr=0, mtlrect=0))
+            settings.BALANCES.unlink(missing_ok=True)
+
+    def test_a_task_is_created_once_and_outside_the_transaction(self):
+        key = self.create(ALICE, 'solution', benefit='benefit')
+        def create(card, body, benefit, account):
+            with closing(sqlite3.connect(settings.DB, timeout=0)) as db:
+                db.execute('BEGIN IMMEDIATE')
+            self.assertEqual((card, body, benefit, account), (key, 'solution', 'benefit', BOB))
+            return 7
+        with patch.object(bootstrap.gtm, 'create', side_effect=create) as created:
+            with self.assertRaises(Conflict):
+                bootstrap.create_task(BOB, dict(id=key, version=9))
+            card = bootstrap.create_task(BOB, dict(id=key, version=1))['ideas'][0]
+            self.assertEqual(card['tasks'], [dict(id=7, canRemove=True)])
+            with self.assertRaises(Conflict):
+                bootstrap.create_task(BOB, dict(id=key, version=card['version']))
+            created.assert_called_once()
+        with self.assertRaises(Unavailable):
+            bootstrap.gtm.create(key, 'solution', '', BOB)
+
+    def test_only_an_unknown_task_number_is_refused(self):
+        key = self.create(ALICE, 'solution')
+        for answer, error in (({'exists': False}, Invalid), ({'exists': True}, None), (Unavailable, None)):
+            call = dict(side_effect=answer) if isinstance(answer, type) else dict(return_value=answer)
+            with self.subTest(answer=answer), patch.object(bootstrap.gtm, '_call', **call):
+                if error:
+                    with self.assertRaises(error):
+                        self.act(ALICE, 'attach', id=key, task=5)
+                else:
+                    self.act(ALICE, 'attach', id=key, task=5)
+                    self.act(ALICE, 'detach', id=key, task=5)
+        for task in (0, -1, 2**31, True, '5', None):
+            with self.subTest(task=task), self.assertRaises(Invalid):
+                self.act(ALICE, 'attach', id=key, task=task)
+        self.act(ALICE, 'attach', id=key, task=5)
+        with patch.object(bootstrap.gtm, '_call', return_value=dict(statuses={'5': 'done', '6': None})):
+            self.assertEqual(bootstrap.tasks(BOB)['statuses'], {'5': 'done'})

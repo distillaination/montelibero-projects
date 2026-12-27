@@ -1,6 +1,7 @@
 """Validated values. Authentication and signature verification belong to the gateway."""
 import re
 from dataclasses import dataclass
+from typing import ClassVar
 
 from .exceptions import Invalid
 
@@ -12,6 +13,30 @@ class ProjectId:
     def __post_init__(self):
         if type(self.value) is not int or not 0 < self.value < 2**63:
             raise Invalid
+
+
+@dataclass(frozen=True)
+class TaskId:
+    """Number of a task in the external task manager."""
+    value: int
+
+    def __post_init__(self):
+        if type(self.value) is not int or not 0 < self.value < 2**31:
+            raise Invalid
+
+
+@dataclass(frozen=True)
+class Phase:
+    """A step on the way from a problem to a program. Later steps grow out of earlier ones."""
+    ORDER: ClassVar[tuple[str, ...]] = ('problem', 'solution', 'project', 'program')
+    value: str = 'solution'
+
+    def __post_init__(self):
+        if self.value not in self.ORDER:
+            raise Invalid
+
+    def precedes(self, other: 'Phase') -> bool:
+        return self.ORDER.index(self.value) < self.ORDER.index(other.value)
 
 
 @dataclass(frozen=True)

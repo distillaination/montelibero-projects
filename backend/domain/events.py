@@ -67,5 +67,35 @@ class ProposalAdded(ProjectEvent):
     kind = 'note'
 
 
+@dataclass(frozen=True)
+class PhaseChanged(ProjectEvent):
+    phase: str
+    kind = 'phase'
+
+
+@dataclass(frozen=True)
+class SourceLinked(ProjectEvent):
+    source: int
+    kind = 'link'
+
+
+@dataclass(frozen=True)
+class SourceUnlinked(ProjectEvent):
+    source: int
+    kind = 'unlink'
+
+
+@dataclass(frozen=True)
+class TaskAttached(ProjectEvent):
+    task: int
+    kind = 'attach'
+
+
+@dataclass(frozen=True)
+class TaskDetached(ProjectEvent):
+    task: int
+    kind = 'detach'
+
+
 class ProjectDeleted(ProjectEvent):
     kind = 'delete'
