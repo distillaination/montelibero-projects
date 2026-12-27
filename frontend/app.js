@@ -8,6 +8,11 @@ function node(tag,text,cls=''){
   n.className=cls;
   return n;
 }
+// The first line of a card is its title, here and in GTM.
+function short(text){
+  const title=text.split('\n')[0];
+  return title.length>90?title.slice(0,89).trimEnd()+'…':title;
+}
 function toggle(open){
   form.hidden=!open;
   $('new').setAttribute('aria-expanded',String(open));
@@ -59,7 +64,7 @@ function additions(card,item){
   if(item.canDelete){
     const del=node('button','Удалить','link remove');
     del.onclick=()=>{
-      if(confirm('Удалить дело «'+item.body.slice(0,100)+'»?')) load({action:'delete',id:item.id,version:item.version});
+      if(confirm('Удалить дело «'+short(item.body)+'»?')) load({action:'delete',id:item.id,version:item.version});
     };
     actions.append(del);
   }
@@ -103,7 +108,9 @@ function drawCard(item){
   const date=new Date((item.updated ?? item.created)*1000).toLocaleString('ru',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'});
   const meta=node('div','','meta');
   meta.append(node('span',phases[item.phase].one,'tag '+item.phase),item.author+' · последнее обновление — '+date);
-  card.append(meta,node('p',item.body,'body'));
+  const [title,...details]=item.body.split('\n');
+  card.append(meta,node('p',title,'body'));
+  if(details.length)card.append(node('p',details.join('\n').trim(),'benefit'));
   if(item.benefit) card.append(node('p',item.benefit,'benefit'));
   relations(card,item);
   additions(card,item);
@@ -298,7 +305,7 @@ function drawBanners(state,cards){
         details.append(node('summary',text));
         for(const row of rows){
           const card=bannerCards.find(i=>i.id===row.id);
-          const link=node('a',(card?.body.slice(0,90)||'Дело №'+row.id)+(row.count>1?' · '+row.count:''));
+          const link=node('a',(card?short(card.body):'Дело №'+row.id)+(row.count>1?' · '+row.count:''));
           link.href='#project-'+row.id;
           details.append(link);
         }

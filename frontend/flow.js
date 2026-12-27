@@ -29,7 +29,6 @@ const sorts={updated:item=>item.updated,people:item=>item.people.length,
 let ideas=[],resources=null,tasks=null,relation=null,refreshes=0,drawn='';
 
 const byId=id=>ideas.find(item=>item.id===id);
-const short=text=>text.length>90?text.slice(0,89).trimEnd()+'…':text;
 const precedes=(a,b)=>order.indexOf(a.phase)<order.indexOf(b.phase);
 const pair=(a,b)=>precedes(a,b)?[a,b]:[b,a];
 const linked=(earlier,later)=>later.sources.some(source=>source.id===earlier.id);

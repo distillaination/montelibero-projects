@@ -305,7 +305,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     settings.GTM_SOCKET='mock'
     states={101:'in progress'}
     def make(card,body,benefit,account):
-        assert (body,benefit,account)==('Проблема','',b)
+        assert (body,benefit,account)==('Проблема\n\nПодробности','',b)
         states[102]='not started'
         return 102
     def fits():
@@ -321,7 +321,7 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
         assert page.inner_text('#total').replace('\xa0',' ')=='Участники 1 · LABR 1,5 · MTLRECT 2'
         page.click('#new')
         page.select_option('#phase','problem')
-        page.fill('#body','Проблема')
+        page.fill('#body','Проблема\n\nПодробности')
         page.click('text=Опубликовать')
         page.click('text=Предложить решение')
         assert '«Проблема»' in page.inner_text('#relation')
@@ -349,9 +349,11 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
         task.fill('https://task.eurmtl.me/task/101')
         task.press('Enter')
         page.wait_for_selector('text=Задача ГТМ №101 — в работе')
-        page.once('dialog',lambda dialog:dialog.accept())
+        asked=[]
+        page.once('dialog',lambda dialog:(asked.append(dialog.message),dialog.accept()))
         card('Проблема').get_by_text('Создать задачу в ГТМ').click()
         page.wait_for_selector('text=Задача ГТМ №102 — не начата')
+        assert asked[0].startswith('Создать в ГТМ задачу «Проблема»?')
         assert fits()
         card('Шаг').get_by_label('Убрать связь').last.click()
         card('Шаг').wait_for(state='detached')
