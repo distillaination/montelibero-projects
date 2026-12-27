@@ -2,10 +2,11 @@ import tempfile,threading,urllib.request,urllib.error,json
 import socket, time, uvicorn
 from backend import bootstrap as app, settings
 from backend.infrastructure.persistence import sqlite_store
-from backend.infrastructure.integrations import consent
+from backend.infrastructure.integrations import consent,gtm
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 from backend.server import create_app
 from playwright.sync_api import sync_playwright
 settings.ADMIN='G'+'C'*55
@@ -289,6 +290,88 @@ with tempfile.TemporaryDirectory() as d,sync_playwright() as p:
     page.wait_for_selector('.banner.name')
     assert page.locator('.banner.telegram').count()==0
     print('PASS: personal banner preview, reset, dismissal and mobile layout')
+    for path in ('resources','tasks'):
+        for headers,code in [({},401),({'X-Auth-Account':b},403),({'X-Auth-Account':b,'X-Auth-Role':'level0'},403)]:
+            assert page.request.get(url+path,headers=headers).status==code
+    trusted={'X-Auth-Account':b,'X-Auth-Role':'level1'}
+    assert page.request.get(url+'resources',headers=trusted).json()['all']==dict(people=1,labr=None,mtlrect=None)
+    assert page.request.get(url+'tasks',headers=trusted).json()==dict(canCreate=False,statuses={})
+    assert page.request.post(url+'tasks',headers={**trusted,'Origin':settings.ORIGIN},data={'id':1,'version':1}).status==409
+    settings.BALANCES=Path(d+'/balances.json')
+    settings.BALANCES.write_text(json.dumps(dict(at=1798300000,holdings={a:[15000000,20000000],b:[5000000,0]})))
+    settings.GTM_SOCKET='mock'
+    states={101:'in progress'}
+    def make(card,body,benefit,account):
+        assert (body,benefit,account)==('Проблема','',b)
+        states[102]='not started'
+        return 102
+    def fits():
+        return page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+    def steps():
+        return [x.split()[-1] for x in page.locator('.step').all_inner_texts()]
+    with mock.patch.object(gtm,'exists',lambda task:task in states), \
+            mock.patch.object(gtm,'statuses',lambda tasks:{str(task):states[task] for task in tasks}), \
+            mock.patch.object(gtm,'create',make):
+        page.set_extra_http_headers(trusted)
+        page.goto(url)
+        page.wait_for_selector('#totals:visible')
+        assert page.inner_text('#total').replace('\xa0',' ')=='Участники 1 · LABR 1,5 · MTLRECT 2'
+        page.click('#new')
+        page.select_option('#phase','problem')
+        page.fill('#body','Проблема')
+        page.click('text=Опубликовать')
+        page.click('text=Предложить решение')
+        assert '«Проблема»' in page.inner_text('#relation')
+        assert page.locator('#phase option:disabled').all_inner_texts()==['Проблема']
+        page.fill('#body','Шаг')
+        page.click('text=Опубликовать')
+        page.wait_for_url('**/projects/?focus=*')
+        assert steps()==['Проблемы','Решения'] and fits()
+        def card(name):
+            return page.locator('article').filter(has=page.locator('.body').get_by_text(name,exact=True))
+        card('Шаг').get_by_text('Готов участвовать').click()
+        page.wait_for_selector('#total:has-text("LABR 0,5")')
+        assert 'LABR 0,5' in card('Шаг').locator('footer').inner_text().replace('\xa0',' ')
+        card('Шаг').get_by_text('Сделать проектом').click()
+        card('Шаг').get_by_text('Включить в программу').click()
+        page.fill('#body','Цель')
+        page.click('text=Опубликовать')
+        card('Цель').wait_for()
+        assert steps()==['Проблемы','Проекты','Программы']
+        card('Шаг').get_by_text('Прикрепить задачу').click()
+        task=card('Шаг').get_by_label('Номер задачи')
+        task.fill('999')
+        task.press('Enter')
+        page.wait_for_selector('text=Задачи с таким номером в ГТМ нет.')
+        task.fill('https://task.eurmtl.me/task/101')
+        task.press('Enter')
+        page.wait_for_selector('text=Задача ГТМ №101 — в работе')
+        page.once('dialog',lambda dialog:dialog.accept())
+        card('Проблема').get_by_text('Создать задачу в ГТМ').click()
+        page.wait_for_selector('text=Задача ГТМ №102 — не начата')
+        assert fits()
+        card('Шаг').get_by_label('Убрать связь').last.click()
+        card('Шаг').wait_for(state='detached')
+        page.click('#views a[data-view=program]')
+        assert page.locator('article').count()==1 and page.url.endswith('?view=program')
+        card('Цель').get_by_text('Добавить проект').click()
+        card('Цель').get_by_label('Какой проект?').select_option(label='Шаг')
+        card('Цель').get_by_role('button',name='Добавить',exact=True).click()
+        card('Цель').get_by_text('Вся цепочка · 3').click()
+        assert steps()==['Проблемы','Проекты','Программы']
+        page.go_back()
+        assert page.locator('#views a[aria-current]').get_attribute('data-view')=='program'
+        page.click('#views a[data-view=waiting]')
+        assert card('Цель').count()==0
+        page.click('#views a[data-view=all]')
+        page.select_option('#sort','mtlrect')
+        assert '<b>Предложение</b>'==page.locator('.body').first.inner_text() and fits()
+        page.set_extra_http_headers({'X-Auth-Account':a})
+        page.reload()
+        page.wait_for_selector('text=Задача ГТМ №101')
+        assert not page.locator('#totals').is_visible() and not page.locator('.createTask:visible').count()
+        assert not page.locator('.unlink').count() and page.get_by_text('Изменить тип').count()==1
+    print('PASS: path from a problem to a program, balances and tasks from level 1, filters and history')
     browser.close()
     server.should_exit=True
     thread.join(5)

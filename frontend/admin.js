@@ -67,7 +67,8 @@ function daysSinceVisit(timestamp,now=new Date()){
 function drawUsers(){
   if(!data)return;
   const query=$('person').value.trim().toLowerCase();
-  const names={create:'Предложено дело',note:'Добавлено уточнение',join:'Запись в участники',leave:'Отзыв участия',delete:'Удалено дело'};
+  const names={create:'Предложено дело',note:'Добавлено уточнение',join:'Запись в участники',leave:'Отзыв участия',delete:'Удалено дело',
+    phase:'Изменён тип',link:'Связано с другим делом',unlink:'Убрана связь',attach:'Прикреплена задача ГТМ',detach:'Откреплена задача ГТМ'};
   const cards=new Map(data.ideas.map(i=>[i.id,i.body]));
   $('users').replaceChildren();
   for(const u of data.users){

@@ -25,13 +25,6 @@ function additions(card,item){
   const actions=node('div','','actions');
   const add=node('button','Добавить уточнение или предложение','link');
   actions.append(add);
-  if(item.canDelete){
-    const del=node('button','Удалить','link remove');
-    del.onclick=()=>{
-      if(confirm('Удалить дело «'+item.body.slice(0,100)+'»?')) load({action:'delete',id:item.id,version:item.version});
-    };
-    actions.append(del);
-  }
   const editor=node('form','','note');
   const label=node('label','Уточнение или предложение');
   const input=node('textarea','');
@@ -62,6 +55,15 @@ function additions(card,item){
     load({action:'note',id:item.id,version:item.version,body});
   };
   card.append(actions,editor);
+  pathActions(actions,item);
+  if(item.canDelete){
+    const del=node('button','Удалить','link remove');
+    del.onclick=()=>{
+      if(confirm('Удалить дело «'+item.body.slice(0,100)+'»?')) load({action:'delete',id:item.id,version:item.version});
+    };
+    actions.append(del);
+  }
+  nextSteps(card,item);
 }
 const accountButton=$('accountButton'),accountLinks=$('accountLinks');
 function menu(open){
@@ -92,36 +94,47 @@ function renderAccount(data){
 function render(data){
   renderAccount(data);
   drawBanners(data.banners, data.ideas);
-  $('count').textContent=data.ideas.length;
-  const list=$('list');
-  list.replaceChildren();
-  if(!data.ideas.length){
-    const empty=node('div','','empty');
-    empty.append(node('strong','Предложений пока нет'),node('p','Вы можете предложить первое дело, даже если сами не планируете участвовать.'));
-    list.append(empty);
-  }
-  for(const item of data.ideas){
-    const card=node('article','');
-    card.id='project-'+item.id;
-    const date=new Date((item.updated ?? item.created)*1000).toLocaleString('ru',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'});
-    card.append(node('div',item.author+' · последнее обновление — '+date,'meta'),node('p',item.body,'body'));
-    if(item.benefit) card.append(node('p',item.benefit,'benefit'));
-    additions(card,item);
-    const foot=node('footer','');
-    const btn=node('button',item.joined?'Отозвать участие':'Готов участвовать',item.joined?'light':'');
-    btn.onclick=()=>me?load({action:'participate',id:item.id,version:item.version,join:!item.joined}):login.click();
-    foot.append(node('span',item.people.length?'Готовы участвовать · '+item.people.join(', '):'Пока никто не записался'),btn);
-    card.append(foot);
-    list.append(card);
-  }
+  drawPath(data.ideas);
+  if(me)refresh();
 }
-async function load(payload){
+function drawCard(item){
+  const card=node('article','');
+  card.id='project-'+item.id;
+  const date=new Date((item.updated ?? item.created)*1000).toLocaleString('ru',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'});
+  const meta=node('div','','meta');
+  meta.append(node('span',phases[item.phase].one,'tag '+item.phase),item.author+' · последнее обновление — '+date);
+  card.append(meta,node('p',item.body,'body'));
+  if(item.benefit) card.append(node('p',item.benefit,'benefit'));
+  relations(card,item);
+  additions(card,item);
+  const foot=node('footer','');
+  const btn=node('button',item.joined?'Отозвать участие':'Готов участвовать',item.joined?'light':'');
+  btn.onclick=()=>me?load({action:'participate',id:item.id,version:item.version,join:!item.joined}):login.click();
+  const people=node('span',item.people.length?'Готовы участвовать · '+item.people.join(', '):'Пока никто не записался');
+  people.append(node('span','','power'));
+  foot.append(people,btn);
+  card.append(foot);
+  return card;
+}
+function failure(code,payload){
+  if(!payload)return 'Не удалось загрузить список. Обновите страницу.';
+  if(code==='refreshed')return payload.action==='create'?
+    'Такое дело у вас уже есть, или связанная карточка изменилась. Список обновлён.':
+    'Карточка изменилась. Список обновлён. Проверьте изменения и повторите действие.';
+  if(code==='409')return 'Карточка изменилась. Обновите страницу.';
+  if(code==='400'&&payload.action==='attach')return 'Задачи с таким номером в ГТМ нет.';
+  if(code==='429')return payload.action?'Слишком много изменений. Подождите минуту.':
+    'Сегодня создано уже много задач. Прикрепите существующую или вернитесь завтра.';
+  if(code==='503')return 'ГТМ сейчас не отвечает. Попробуйте позже.';
+  return 'Не удалось сохранить. Проверьте вход через Stellar и повторите попытку.';
+}
+async function load(payload,url='/projects/account'){
   if(busy) return;
   busy=true;
   $('error').hidden=true;
   document.querySelectorAll('button').forEach(b=>b.disabled=true);
   try{
-    let res=await fetch('/projects/account',payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{redirect:'manual'});
+    let res=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{redirect:'manual'});
     if(!payload && !res.ok){
       const guest=res.status===401||res.type==='opaqueredirect';
       res=await fetch('list',guest?{headers:{'X-Projects-Guest':'1'}}:{});
@@ -137,12 +150,21 @@ async function load(payload){
     const data=await res.json();
     if(['note','delete'].includes(payload?.action)) drafts.delete(payload.id);
     render(data);
-    if(payload?.action==='create'){form.reset();toggle(false)}
+    if(payload?.action==='create'){
+      form.reset();
+      toggle(false);
+      const id=Math.max(...data.ideas.map(item=>item.id));
+      if(relation)go('?focus='+id);
+      else reveal(id);
+    }else if(payload){
+      // The card moves up in the list, and a new type moves it to another filter.
+      const {focus,view}=current();
+      if(payload.action==='phase'&&!focus&&phases[view])go('?view='+payload.phase);
+      $('project-'+payload.id)?.scrollIntoView({block:'nearest'});
+    }
   }catch(e){
     if(!payload) $('list').textContent='';
-    $('error').textContent=e.message==='refreshed'?'Карточка изменилась. Список обновлён. Проверьте изменения и повторите действие.':
-      e.message==='409'?'Карточка изменилась. Обновите страницу.':e.message==='429'?'Слишком много предложений. Подождите минуту.':
-      payload?'Не удалось сохранить. Проверьте вход через Stellar и повторите попытку.':'Не удалось загрузить список. Обновите страницу.';
+    $('error').textContent=failure(e.message,payload);
     $('error').hidden=false;
     $('error').scrollIntoView({block:'nearest'});
   }finally{
@@ -226,16 +248,21 @@ if($('profile')){
   window.addEventListener('focus',()=>subscription('status'));
   loadProfile();
 }else{
-  $('new').onclick=()=>me?toggle(form.hidden):login.click();
+  startPath();
+  $('new').onclick=()=>{
+    if(!me)return login.click();
+    if(form.hidden)propose(phases[current().view]?current().view:'solution');
+    else toggle(false);
+  };
   $('cancel').onclick=()=>toggle(false);
   $('body').oninput=()=>$('body').setCustomValidity('');
   form.onsubmit=e=>{
     e.preventDefault();
     const body=$('body').value.trim();
     if(!body){$('body').setCustomValidity('Опишите дело.');form.reportValidity();return}
-    load({action:'create',body,benefit:$('benefit').value.trim()});
+    load({action:'create',phase:$('phase').value,...relation,body,benefit:$('benefit').value.trim()});
   };
-  load();
+  load().then(revealHash);
 }
 
 let bannerCards=[],lastActivity=Date.now(),bannerBusy=false;
